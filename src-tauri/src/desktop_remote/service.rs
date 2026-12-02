@@ -262,6 +262,7 @@ fn daemon() -> Result<(), String> {
         .map_err(|e| format!("创建远控运行时失败: {e}"))?;
     tauri::async_runtime::set(runtime.handle().clone());
     runtime.block_on(async {
+        let account = ClawkitAccountClient::default();
         let mut retry = 0;
         while enabled() {
             // Prepare only an absent/stale endpoint; never replace a live official router.
@@ -272,8 +273,8 @@ fn daemon() -> Result<(), String> {
                     clawkit_desktop_bridge::maintain_background_router(&home, &exe)).await;
             }
             if retry == 0 {
-                let _ = ClawkitAccountClient::default().ensure_session().await;
-                if state.start(None).is_err() {
+                let _ = account.ensure_session().await;
+                if state.start_with_account(None, &account).is_err() {
                     super::phase(None, &state, "login-required");
                 }
                 retry = 30;

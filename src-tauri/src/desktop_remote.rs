@@ -73,6 +73,10 @@ impl DesktopRemoteState {
     }
 
     fn start(&self, app: Option<AppHandle>) -> Result<(), String> {
+        self.start_with_account(app, &ClawkitAccountClient::default())
+    }
+
+    fn start_with_account(&self, app: Option<AppHandle>, account: &ClawkitAccountClient) -> Result<(), String> {
         let mut state = self.0.lock().map_err(|_| "远程状态不可用")?;
         if state.enabled && state.task.as_ref().is_some_and(|task| !task.inner().is_finished()) {
             return Ok(());
@@ -83,7 +87,8 @@ impl DesktopRemoteState {
         state.enabled=false;
         state.task.take();
         // Validate local storage before claiming remote is enabled.
-        let queue_scope = ClawkitAccountClient::default().remote_queue_scope()?;
+        let account = account.clone();
+        let queue_scope = account.remote_queue_scope()?;
         let bridge = Bridge::open_with_queue_storage(
             &codex_home(),
             // Preserve durable receipts from prior releases; never lose unknown sends.
@@ -97,7 +102,7 @@ impl DesktopRemoteState {
         let runtime = self.clone();
         state.task = Some(tauri::async_runtime::spawn(async move {
             let queue_bridge = bridge.clone();
-            let queue_account = ClawkitAccountClient::default();
+            let queue_account = account.clone();
             let queue_enabled = state_flag(&queue_bridge);
             let relay_scope = queue_scope.clone();
             struct Disable(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -123,7 +128,6 @@ impl DesktopRemoteState {
             });
             let mut delay = 1;
             loop {
-                let account = ClawkitAccountClient::default();
                 let _ = account.ensure_session().await;
                 if account.remote_queue_scope().ok().as_deref() != Some(relay_scope.as_str()) {
                     phase(app.as_ref(), &runtime, "login-required");
@@ -168,6 +172,8 @@ async fn relay(
         return Err(());
     }
     let config = WebSocketConfig::default()
+        .read_buffer_size(8 * 1024)
+        .write_buffer_size(8 * 1024)
         .max_message_size(Some(2 * 1024 * 1024))
         .max_frame_size(Some(2 * 1024 * 1024));
     let (mut socket, _) = tokio::time::timeout(
@@ -185,10 +191,11 @@ async fn relay(
     let catalog_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let status_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let (owner_streams, claude_events) = { let bridge = bridge.lock().expect("bridge"); (bridge.owner_streams(), bridge.claude_events()) };
-    let event_task = tauri::async_runtime::spawn(events::pump(owner_streams, claude_events, codex_home(), storage().join("accounts").join(expected_scope), responses.clone()));
-    struct Abort(tauri::async_runtime::JoinHandle<()>);
-    impl Drop for Abort { fn drop(&mut self) { self.0.abort(); } }
-    let _event_task = Abort(event_task);
+    // The relay only forwards to online mobile peers. Start each subscription
+    // with a fresh cursor so reconnecting phones get the normal reset snapshot.
+    struct EventPump(tauri::async_runtime::JoinHandle<()>);
+    impl Drop for EventPump { fn drop(&mut self) { self.0.abort(); } }
+    let mut event_pump: Option<EventPump> = None;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
     let mut last_received = std::time::Instant::now();
     loop {
@@ -214,7 +221,16 @@ async fn relay(
                     Some(Ok(Message::Text(raw))) => {
                         let Ok(envelope) = serde_json::from_str::<Value>(&raw) else {continue;};
                         if envelope["type"] == "relay.peer" && envelope["role"] == "mobile" {
-                            phase(app,state,if envelope["online"]==true {"connected"} else {"waiting"});
+                            let online = envelope["online"] == true;
+                            if online && event_pump.is_none() {
+                                event_pump = Some(EventPump(tauri::async_runtime::spawn(events::pump(
+                                    owner_streams.clone(), claude_events.clone(), codex_home(),
+                                    storage().join("accounts").join(expected_scope), responses.clone(),
+                                ))));
+                            } else if !online {
+                                event_pump = None;
+                            }
+                            phase(app,state,if online {"connected"} else {"waiting"});
                         }
                         if envelope["type"] != "relay.data" {continue;}
                         let Some(payload) = envelope["payload"].as_str().filter(|value|value.len()<=32*1024) else {continue;};

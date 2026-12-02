@@ -5,6 +5,7 @@ mod control;
 pub(crate) mod history_index;
 pub(crate) mod output;
 mod events;
+mod replay_payload;
 mod reminders;
 pub(crate) mod responses;
 use serde_json::{json, Value};

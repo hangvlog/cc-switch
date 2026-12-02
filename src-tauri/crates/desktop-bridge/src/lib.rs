@@ -52,6 +52,21 @@ mod unread;
 mod launch_cli;
 
 #[cfg(unix)]
+fn ipc_executable(desktop: &Path) -> PathBuf {
+    // Ordinary (non-integrated) builds keep the same entry points in the main binary.
+    #[cfg(target_os = "macos")]
+    if desktop.file_name().is_some_and(|name| name == "cc-switch")
+        && desktop.parent().is_some_and(|path| path.ends_with("Contents/MacOS"))
+    {
+        let helper = desktop.with_file_name("clawkit-ipc");
+        if helper.is_file() {
+            return helper;
+        }
+    }
+    desktop.into()
+}
+
+#[cfg(unix)]
 pub fn maintain_background_router(home: &Path, executable: &Path) -> Result<(), String> {
     router_launch::maintain(home, executable)
 }

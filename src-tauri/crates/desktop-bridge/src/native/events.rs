@@ -1,5 +1,6 @@
 //! Bounded, process-scoped event replay and single-consumer human requests.
 use serde_json::{json, Value};
+use super::replay_payload::ReplayPayload;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -11,7 +12,7 @@ pub(super) struct Events {
     pub epoch: String,
     seq: u64,
     bytes: usize,
-    retained: VecDeque<(u64, Box<str>)>,
+    retained: VecDeque<(u64, ReplayPayload)>,
     pending: HashMap<String, Value>,
     answered: HashSet<String>,
     answered_order: VecDeque<String>,
@@ -71,14 +72,13 @@ impl Events {
 
     fn push(&mut self, message: &Value) {
         self.seq += 1;
-        // Idle relays retain up to 4096 messages. Keep compact wire JSON instead
-        // of an allocated object tree per message. Only the requested page is decoded.
-        let payload = message.to_string().into_boxed_str();
-        self.bytes += payload.len();
+        let json = serde_json::to_vec(message).expect("serialize replay event");
+        let payload = ReplayPayload::new(json, REPLAY_PAGE_BYTES);
+        self.bytes += payload.wire_len;
         self.retained.push_back((self.seq, payload));
         while self.bytes > MAX_BYTES || self.retained.len() > MAX_EVENTS {
             if let Some((_, removed)) = self.retained.pop_front() {
-                self.bytes -= removed.len();
+                self.bytes -= removed.wire_len;
             }
         }
     }
@@ -92,11 +92,10 @@ impl Events {
         let mut events = Vec::new();
         if !reset {
             for (seq, payload) in self.retained.iter().filter(|v| v.0 > cursor) {
-                if size + payload.len() > REPLAY_PAGE_BYTES { break; }
-                // Every payload was serialized from a Value by push().
-                let message: Value = serde_json::from_str(payload).expect("stored replay JSON");
+                if size + payload.wire_len > REPLAY_PAGE_BYTES { break; }
+                let Some(message) = payload.decode() else { break };
                 events.push(json!({"seq": seq, "message": message}));
-                size += payload.len();
+                size += payload.wire_len;
                 if events.len() >= 128 { break; }
             }
         }

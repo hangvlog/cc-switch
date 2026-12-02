@@ -36,7 +36,7 @@ pub(super) fn launch(mut engine: Command, home: &Path) -> Result<i32, String> {
     let (engine_input, relay_input) = pair()?;
     let (relay_output, engine_output) = pair()?;
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut relay = Command::new(executable);
+    let mut relay = Command::new(crate::ipc_executable(&executable));
     relay
         .arg("--clawkit-engine-relay")
         .arg(home)

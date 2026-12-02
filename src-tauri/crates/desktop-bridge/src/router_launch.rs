@@ -52,7 +52,7 @@ pub fn ensure_before_launch(home: &Path, executable: &Path) -> Result<(), String
         .map_err(|e| e.to_string())?;
     }
     use std::process::{Command, Stdio};
-    let mut child = Command::new(executable)
+    let mut child = Command::new(crate::ipc_executable(executable))
         .arg("--clawkit-ipc-router")
         .arg(home)
         .env_remove("CODEX_CLI_PATH")
@@ -108,7 +108,7 @@ pub fn maintain(home: &Path, executable: &Path) -> Result<(), String> {
         std::fs::rename(&path,path.with_file_name(format!("ipc.sock.before-clawkit-{}",uuid::Uuid::new_v4())))
             .map_err(|e|e.to_string())?;
     }
-    let mut child = std::process::Command::new(executable)
+    let mut child = std::process::Command::new(crate::ipc_executable(executable))
         .arg("--clawkit-ipc-router").arg(home).arg(std::process::id().to_string())
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null()).spawn().map_err(|e|e.to_string())?;

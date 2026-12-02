@@ -163,7 +163,8 @@ fn run_relay(input: EngineInput, output: impl std::io::Read + Send + 'static, ho
         std::thread::spawn(move || {
             let mut reader = BufReader::new(std::io::stdin());
             while let Ok(Some(line)) = read_line(&mut reader, 64 * 1024 * 1024) {
-                if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                let message = serde_json::from_slice::<Value>(&line).ok();
+                if let Some(value) = &message {
                     if value["method"] == "initialize"
                         && ["codex_desktop", "Codex Desktop"]
                             .iter()
@@ -174,7 +175,6 @@ fn run_relay(input: EngineInput, output: impl std::io::Read + Send + 'static, ho
                     }
                 }
                 let mut state = events.lock().unwrap();
-                let message = serde_json::from_slice::<Value>(&line).ok();
                 if message.as_ref().is_some_and(|v| state.already_answered(v)) { continue; }
                 if send(&input, line.trim_ascii_end()).is_err() { break; }
                 if let Some(value) = message.filter(|v| v.get("method").is_none()) {
