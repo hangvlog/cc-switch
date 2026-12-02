@@ -45,3 +45,7 @@ Rollback: disable the service, restore 3.19.55, then enable its in-process remot
 手机离线时保留认证、中继心跳、待发队列与本机回放。手机在线后启动事件订阅，重新获取回放位置与待处理请求。集成 Mac 包的 IPC 路由与 Codex 会话中继使用独立的小型可执行文件。已有连接在其原进程内继续，直到使用者自然退出。macOS 对可压缩的回放记录使用系统 LZ4，条数、原始字节预算、分页和重置规则维持原协议，超出单页的事件仅保留原始长度与序号。
 
 3.20.14 的 Mac 集成包单独构建 IPC 辅助程序，使用 `cargo build --release --locked --no-default-features --bin clawkit-ipc`（工作目录 `src-tauri/crates/desktop-bridge`），再将二进制通过 `CLAWKIT_IPC_BINARY` 传给打包脚本。辅助程序无需加载 AppKit 或辅助功能框架。远控 LaunchAgent 和独立 IPC 子进程使用面向低并发的系统内存分配器设置；桌面界面以及用户的 Codex 引擎沿用自己的设置。
+
+## 3.20.15 后台写入与空闲唤醒优化
+
+macOS 远控守护不再每秒通过临时文件 + `fsync` 覆写 `service-status.json`：状态文件仅在启动、阶段/状态变更和退出时以无 `fsync` 原子重命名落盘；存活检查通过 `service.lock` 的非阻塞 `flock` 与 PID 核验完成，并通过 `kqueue EVFILT_VNODE` 监听配置目录替代 1 秒轮询。后台路由巡检降频至 30 秒，且对活跃的自有 `clawkit-router.json`（同 inode 且进程存活）直接放行，不再发起探测性 socket 连接。远控待发队列为空时由原子标记和 `Notify` 驱动休眠，取消每 3 秒 SQLite 轮询。`clawkit-ipc --clawkit-ipc-router` 用 `poll(2)` + 非阻塞唤醒管道替换 100 ms 休眠循环，在存在连接且无待决请求时无限期阻塞等待事件。

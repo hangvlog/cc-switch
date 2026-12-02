@@ -4,6 +4,8 @@ use crate::clawkit_account::ClawkitAccountClient;
 mod events;
 #[cfg(target_os = "macos")]
 mod service;
+#[cfg(target_os = "macos")]
+mod watch;
 use clawkit_desktop_bridge::{Bridge, CatalogReader};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -24,7 +26,10 @@ struct Runtime {
 }
 
 #[derive(Clone, Default)]
-pub struct DesktopRemoteState(Arc<Mutex<Runtime>>);
+pub struct DesktopRemoteState {
+    runtime: Arc<Mutex<Runtime>>,
+    notify: Arc<tokio::sync::Notify>,
+}
 
 fn storage() -> PathBuf {
     #[cfg(target_os = "macos")]
@@ -41,8 +46,9 @@ fn codex_home() -> PathBuf {
 }
 
 fn phase(app: Option<&AppHandle>, state: &DesktopRemoteState, value: &str) {
-    if let Ok(mut runtime) = state.0.lock() {
-        if runtime.phase != value {
+    let changed = if let Ok(mut runtime) = state.runtime.lock() {
+        let changed = runtime.phase != value;
+        if changed {
             crate::desktop_remote_log::report(value);
         }
         runtime.phase = value.into();
@@ -50,25 +56,46 @@ fn phase(app: Option<&AppHandle>, state: &DesktopRemoteState, value: &str) {
             "desktop-remote-status",
             json!({"enabled":runtime.enabled,"phase":value}),
         ); }
+        changed
+    } else {
+        false
+    };
+    if changed {
+        state.notify.notify_one();
     }
 }
 
 impl DesktopRemoteState {
     fn status(&self) -> Result<Value, String> {
-        let state = self.0.lock().map_err(|_| "远程状态不可用")?;
+        let state = self.runtime.lock().map_err(|_| "远程状态不可用")?;
         Ok(json!({"enabled":state.enabled,"phase":state.phase,"mode":"desktop-owner"}))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_running(&self) -> bool {
+        self.runtime.lock().is_ok_and(|state| {
+            state.enabled && state.task.as_ref().is_some_and(|t| !t.inner().is_finished())
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn changed(&self) -> Arc<tokio::sync::Notify> {
+        self.notify.clone()
+    }
+
     fn stop(&self) -> Result<(), String> {
-        let mut state = self.0.lock().map_err(|_| "远程状态不可用")?;
-        state.enabled = false;
-        if let Some(flag) = state.dispatch_enabled.take() {
-            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut state = self.runtime.lock().map_err(|_| "远程状态不可用")?;
+            state.enabled = false;
+            if let Some(flag) = state.dispatch_enabled.take() {
+                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            state.phase = "disabled".into();
+            if let Some(task) = state.task.take() {
+                task.abort();
+            }
         }
-        state.phase = "disabled".into();
-        if let Some(task) = state.task.take() {
-            task.abort();
-        }
+        self.notify.notify_one();
         Ok(())
     }
 
@@ -77,79 +104,98 @@ impl DesktopRemoteState {
     }
 
     fn start_with_account(&self, app: Option<AppHandle>, account: &ClawkitAccountClient) -> Result<(), String> {
-        let mut state = self.0.lock().map_err(|_| "远程状态不可用")?;
-        if state.enabled && state.task.as_ref().is_some_and(|task| !task.inner().is_finished()) {
-            return Ok(());
-        }
-        if let Some(flag)=state.dispatch_enabled.take() {
-            flag.store(false,std::sync::atomic::Ordering::SeqCst);
-        }
-        state.enabled=false;
-        state.task.take();
-        // Validate local storage before claiming remote is enabled.
-        let account = account.clone();
-        let queue_scope = account.remote_queue_scope()?;
-        let bridge = Bridge::open_with_queue_storage(
-            &codex_home(),
-            // Preserve durable receipts from prior releases; never lose unknown sends.
-            &storage(),
-            &storage().join("accounts").join(&queue_scope),
-        )?;
-        state.dispatch_enabled = Some(bridge.enable_flag());
-        let bridge = Arc::new(Mutex::new(bridge));
-        state.enabled = true;
-        state.phase = "connecting".into();
-        let runtime = self.clone();
-        state.task = Some(tauri::async_runtime::spawn(async move {
-            let queue_bridge = bridge.clone();
-            let queue_account = account.clone();
-            let queue_enabled = state_flag(&queue_bridge);
-            let relay_scope = queue_scope.clone();
-            struct Disable(std::sync::Arc<std::sync::atomic::AtomicBool>);
-            impl Drop for Disable { fn drop(&mut self) { self.0.store(false, std::sync::atomic::Ordering::SeqCst); } }
-            let _disable = Disable(queue_enabled.clone());
-            let queue_worker = tauri::async_runtime::spawn(async move {
+        {
+            let mut state = self.runtime.lock().map_err(|_| "远程状态不可用")?;
+            if state.enabled && state.task.as_ref().is_some_and(|task| !task.inner().is_finished()) {
+                return Ok(());
+            }
+            if let Some(flag)=state.dispatch_enabled.take() {
+                flag.store(false,std::sync::atomic::Ordering::SeqCst);
+            }
+            state.enabled=false;
+            state.task.take();
+            // Validate local storage before claiming remote is enabled.
+            let account = account.clone();
+            let queue_scope = account.remote_queue_scope()?;
+            let bridge = Bridge::open_with_queue_storage(
+                &codex_home(),
+                // Preserve durable receipts from prior releases; never lose unknown sends.
+                &storage(),
+                &storage().join("accounts").join(&queue_scope),
+            )?;
+            state.dispatch_enabled = Some(bridge.enable_flag());
+            let queue_pending = bridge.queue_pending_flag();
+            let queue_notify = Arc::new(tokio::sync::Notify::new());
+            let bridge = Arc::new(Mutex::new(bridge));
+            state.enabled = true;
+            state.phase = "connecting".into();
+            let runtime = self.clone();
+            state.task = Some(tauri::async_runtime::spawn(async move {
+                let queue_bridge = bridge.clone();
+                let queue_account = account.clone();
+                let queue_enabled = state_flag(&queue_bridge);
+                let relay_scope = queue_scope.clone();
+                struct Disable(
+                    std::sync::Arc<std::sync::atomic::AtomicBool>,
+                    Arc<tokio::sync::Notify>,
+                );
+                impl Drop for Disable {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+                        self.1.notify_one();
+                    }
+                }
+                let _disable = Disable(queue_enabled.clone(), queue_notify.clone());
+                let worker_notify = queue_notify.clone();
+                let queue_worker = tauri::async_runtime::spawn(async move {
+                    loop {
+                        if !queue_pending.load(std::sync::atomic::Ordering::Acquire) {
+                            worker_notify.notified().await;
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                        if !queue_enabled.load(std::sync::atomic::Ordering::SeqCst)
+                            || queue_account.remote_queue_scope().ok().as_deref()
+                                != Some(queue_scope.as_str())
+                        {
+                            break;
+                        }
+                        let bridge = queue_bridge.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            if let Ok(bridge) = bridge.lock() {
+                                let _ = bridge.drain_queue();
+                            }
+                        })
+                        .await;
+                    }
+                });
+                let mut delay = 1;
                 loop {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    if !queue_enabled.load(std::sync::atomic::Ordering::SeqCst)
-                        || queue_account.remote_queue_scope().ok().as_deref()
-                            != Some(queue_scope.as_str())
-                    {
+                    let _ = account.ensure_session().await;
+                    if account.remote_queue_scope().ok().as_deref() != Some(relay_scope.as_str()) {
+                        phase(app.as_ref(), &runtime, "login-required");
                         break;
                     }
-                    let bridge = queue_bridge.clone();
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        if let Ok(bridge) = bridge.lock() {
-                            let _ = bridge.drain_queue();
-                        }
-                    })
-                    .await;
+                    phase(app.as_ref(), &runtime, "connecting");
+                    match account.create_owner_socket_ticket().await {
+                        Ok(ticket) => if let Some(url) = ticket["websocketUrl"].as_str() {
+                            if relay(app.as_ref(), &runtime, &account, bridge.clone(), url, &relay_scope, queue_notify.clone()).await.is_ok() { delay = 1; }
+                        },
+                        Err(error) if error.contains("重新登录") => { phase(app.as_ref(),&runtime,"login-required");break; },
+                        Err(_) => {},
+                    }
+                    phase(app.as_ref(), &runtime, "reconnecting");
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    delay = (delay * 2).min(30);
                 }
-            });
-            let mut delay = 1;
-            loop {
-                let _ = account.ensure_session().await;
-                if account.remote_queue_scope().ok().as_deref() != Some(relay_scope.as_str()) {
-                    phase(app.as_ref(), &runtime, "login-required");
-                    break;
+                queue_worker.abort();
+                if let Ok(mut state) = runtime.runtime.lock() {
+                    state.enabled = false;
                 }
-                phase(app.as_ref(), &runtime, "connecting");
-                match account.create_owner_socket_ticket().await {
-                    Ok(ticket) => if let Some(url) = ticket["websocketUrl"].as_str() {
-                        if relay(app.as_ref(), &runtime, &account, bridge.clone(), url, &relay_scope).await.is_ok() { delay = 1; }
-                    },
-                    Err(error) if error.contains("重新登录") => { phase(app.as_ref(),&runtime,"login-required");break; },
-                    Err(_) => {},
-                }
-                phase(app.as_ref(), &runtime, "reconnecting");
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-                delay = (delay * 2).min(30);
-            }
-            queue_worker.abort();
-            if let Ok(mut state) = runtime.0.lock() {
-                state.enabled = false;
-            }
-        }));
+                runtime.notify.notify_one();
+            }));
+        }
+        self.notify.notify_one();
         Ok(())
     }
 }
@@ -165,6 +211,7 @@ async fn relay(
     bridge: Arc<Mutex<Bridge>>,
     url: &str,
     expected_scope: &str,
+    queue_notify: Arc<tokio::sync::Notify>,
 ) -> Result<(), ()> {
     let parsed = url::Url::parse(url).map_err(|_| ())?;
     let connected_token = account.active_credentials().map_err(|_| ())?.0;
@@ -252,8 +299,13 @@ async fn relay(
                             });
                             continue;
                         }
+                        let is_queue_add = request["method"] == "desktop/queue/add";
+                        let notify = queue_notify.clone();
                         tauri::async_runtime::spawn_blocking(move || {
                             if let Some(response) = bridge.lock().ok().and_then(|bridge|bridge.handle(request)) {
+                                if is_queue_add {
+                                    notify.notify_one();
+                                }
                                 permit.send(response);
                             }
                         });

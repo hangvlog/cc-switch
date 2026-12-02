@@ -49,6 +49,13 @@ fn private_dir(path: &Path) -> Result<(), String> {
         .map_err(|_| "无法保护后台目录".into())
 }
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic(path, bytes, true)
+}
+fn write_status(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Status is recreated on every daemon boot; atomic rename avoids fsync barriers while idle.
+    write_atomic(path, bytes, false)
+}
+fn write_atomic(path: &Path, bytes: &[u8], sync: bool) -> Result<(), String> {
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut f = fs::OpenOptions::new()
         .create_new(true)
@@ -58,7 +65,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|_| "无法写入后台配置")?;
     let result = f
         .write_all(bytes)
-        .and_then(|_| f.sync_all())
+        .and_then(|_| if sync { f.sync_all() } else { Ok(()) })
         .and_then(|_| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -110,8 +117,28 @@ fn ctl(args: &[&str]) -> bool {
         .output()
         .is_ok_and(|o| o.status.success())
 }
-fn heartbeat() -> Option<Value> {
-    let path = storage().join("service-status.json");
+fn daemon_lock_held_at(dir: &Path) -> bool {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join("service.lock"))
+    else {
+        return false;
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        false
+    } else {
+        matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EWOULDBLOCK)
+        )
+    }
+}
+fn heartbeat_at(dir: &Path) -> Option<Value> {
+    let path = dir.join("service-status.json");
     let m = fs::symlink_metadata(&path).ok()?;
     if !m.is_file()
         || m.file_type().is_symlink()
@@ -120,14 +147,25 @@ fn heartbeat() -> Option<Value> {
     {
         return None;
     }
-    let v: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    let age = clawkit_desktop_bridge::now_ms().checked_sub(v["updatedAt"].as_u64()?)?;
+    let mut v: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let updated_at = v["updatedAt"].as_u64()?;
     let pid = v["pid"].as_i64()?;
-    if age > 5000 || pid <= 1 || pid > i32::MAX as i64 || unsafe { libc::kill(pid as i32, 0) } != 0
-    {
+    if pid <= 1 || pid > i32::MAX as i64 || unsafe { libc::kill(pid as i32, 0) } != 0 {
+        return None;
+    }
+    let now = clawkit_desktop_bridge::now_ms();
+    if v["serviceRunning"] == true && daemon_lock_held_at(dir) {
+        v["updatedAt"] = json!(now);
+        return Some(v);
+    }
+    let age = now.checked_sub(updated_at)?;
+    if age > 5000 {
         return None;
     }
     Some(v)
+}
+fn heartbeat() -> Option<Value> {
+    heartbeat_at(&storage())
 }
 pub(super) fn status() -> Result<Value, String> {
     let wanted = enabled();
@@ -239,17 +277,22 @@ fn daemon() -> Result<(), String> {
     // Failure must not disable continuation of an already running ordinary Codex.
     let ordinary_launch = clawkit_desktop_bridge::native::ordinary_launch::configure(&router_exe, true);
     let state = DesktopRemoteState::default();
-    let persist = |running: bool| {
+    let mut last_snapshot: Option<Value> = None;
+    let mut persist = |running: bool| -> Result<(), String> {
         let mut v = state
             .status()
             .unwrap_or_else(|_| json!({"phase":"reconnecting"}));
         v["pid"] = json!(std::process::id());
         v["version"] = json!(VERSION);
         v["serviceRunning"] = json!(running);
-        v["updatedAt"] = json!(clawkit_desktop_bridge::now_ms());
         v["ordinaryLaunchConfigured"] = json!(ordinary_launch.is_ok());
         v["ordinaryLaunchReason"] = json!(ordinary_launch.as_ref().err());
-        write_private(
+        if running && last_snapshot.as_ref() == Some(&v) {
+            return Ok(());
+        }
+        last_snapshot = Some(v.clone());
+        v["updatedAt"] = json!(clawkit_desktop_bridge::now_ms());
+        write_status(
             &storage().join("service-status.json"),
             v.to_string().as_bytes(),
         )
@@ -264,25 +307,50 @@ fn daemon() -> Result<(), String> {
     tauri::async_runtime::set(runtime.handle().clone());
     runtime.block_on(async {
         let account = ClawkitAccountClient::default();
-        let mut retry = 0;
+        let state_changed = state.changed();
+        let watcher = super::watch::DirWatcher::new(&storage()).ok();
+        let mut maintain_tick = tokio::time::interval(Duration::from_secs(30));
+        maintain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut first_pass = true;
         while enabled() {
-            // Prepare only an absent/stale endpoint; never replace a live official router.
-            if retry % 10 == 0 {
+            if first_pass {
+                first_pass = false;
+                persist(true)?;
                 let home = codex_home();
                 let exe = router_exe.clone();
-                let _ = tokio::task::spawn_blocking(move ||
-                    clawkit_desktop_bridge::maintain_background_router(&home, &exe)).await;
-            }
-            if retry == 0 {
+                let _ = tokio::task::spawn_blocking(move || {
+                    clawkit_desktop_bridge::maintain_background_router(&home, &exe)
+                })
+                .await;
                 let _ = account.ensure_session().await;
                 if state.start_with_account(None, &account).is_err() {
                     super::phase(None, &state, "login-required");
                 }
-                retry = 30;
+                persist(true)?;
+                maintain_tick.tick().await;
+            }
+            tokio::select! {
+                _ = state_changed.notified() => {}
+                _ = super::watch::wait_or_sleep(watcher.as_ref(), Duration::from_secs(2)) => {}
+                _ = maintain_tick.tick() => {
+                    let home = codex_home();
+                    let exe = router_exe.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        clawkit_desktop_bridge::maintain_background_router(&home, &exe)
+                    })
+                    .await;
+                    if !state.is_running() {
+                        let _ = account.ensure_session().await;
+                        if state.start_with_account(None, &account).is_err() {
+                            super::phase(None, &state, "login-required");
+                        }
+                    }
+                }
+            }
+            if !enabled() {
+                break;
             }
             persist(true)?;
-            retry -= 1;
-            tokio::time::sleep(Duration::from_secs(1)).await;
         }
         state.stop()?;
         persist(false)?;
@@ -334,5 +402,41 @@ mod tests {
         assert!(!text.contains("Bearer"));
         assert!(!text.contains("clawkit-account.json"));
         assert!(text.contains("<key>SuccessfulExit</key><false/>"));
+    }
+
+    #[test]
+    fn heartbeat_uses_lock_liveness_without_rewriting_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.path().join("service.lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let stale_ts = clawkit_desktop_bridge::now_ms().saturating_sub(60_000);
+        write_status(
+            &dir.path().join("service-status.json"),
+            json!({
+                "pid": std::process::id(),
+                "version": VERSION,
+                "serviceRunning": true,
+                "phase": "waiting",
+                "updatedAt": stale_ts,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let live = heartbeat_at(dir.path()).expect("held lock should report live status");
+        assert_eq!(live["phase"], "waiting");
+        assert!(live["updatedAt"].as_u64().unwrap() > stale_ts);
+        drop(lock);
+        assert!(heartbeat_at(dir.path()).is_none());
     }
 }

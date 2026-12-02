@@ -130,6 +130,18 @@ impl Queue {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
     }
+    pub fn has_pending(&self) -> Result<bool, String> {
+        let row: Option<i64> = self
+            .0
+            .query_row(
+                "SELECT 1 FROM queue WHERE status IN ('queued','unknown') LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row.is_some())
+    }
     pub fn heads(&self) -> Result<Vec<(String, String, String, Vec<String>, Vec<String>)>, String> {
         let mut q=self.0.prepare("SELECT id,thread,text,images,files FROM queue q WHERE status IN ('queued','unknown') AND NOT EXISTS (SELECT 1 FROM queue p WHERE p.thread=q.thread AND p.status IN ('queued','unknown','rejected') AND p.rowid<q.rowid) ORDER BY rowid LIMIT 10").map_err(|e|e.to_string())?;
         let rows = q
@@ -169,7 +181,9 @@ mod tests {
     fn persists_orders_deduplicates_and_cancels() {
         let d = tempfile::tempdir().unwrap();
         let q = Queue::open(d.path()).unwrap();
+        assert!(!q.has_pending().unwrap());
         q.add("1", "t", "first").unwrap();
+        assert!(q.has_pending().unwrap());
         let images = vec!["a".repeat(64)];
         q.add_attachments("2", "t", "second", &images, &["b".repeat(64)])
             .unwrap();
@@ -189,5 +203,6 @@ mod tests {
         assert_eq!(q.list("t").unwrap()[0]["imageCount"], 1);
         q.cancel("2", "t").unwrap();
         assert!(q.heads().unwrap().is_empty());
+        assert!(!q.has_pending().unwrap());
     }
 }

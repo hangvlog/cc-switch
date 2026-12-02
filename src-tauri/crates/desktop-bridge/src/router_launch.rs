@@ -19,23 +19,28 @@ pub fn maybe_run() {
     std::process::exit(if result.is_ok() { 0 } else { 2 });
 }
 
+fn router_marker_alive(home: &Path, path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Some(marker) = std::fs::read(home.join("ipc/clawkit-router.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    marker["version"] == 1
+        && marker["inode"].as_u64() == Some(meta.ino())
+        && marker["pid"].as_i64().is_some_and(|pid| {
+            pid > 0 && pid <= i32::MAX as i64 && unsafe { libc::kill(pid as i32, 0) } == 0
+        })
+}
+
 pub fn ensure_before_launch(home: &Path, executable: &Path) -> Result<(), String> {
     let path = home.join("ipc/ipc.sock");
     if path.exists() {
         if UnixStream::connect(&path).is_ok() {
-            let marker = std::fs::read(home.join("ipc/clawkit-router.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-            if marker.as_ref().is_some_and(|m| {
-                m["version"] == 1
-                    && std::fs::symlink_metadata(&path)
-                        .is_ok_and(|meta| m["inode"].as_u64() == Some(meta.ino()))
-                    && m["pid"].as_i64().is_some_and(|pid| {
-                        pid > 0
-                            && pid <= i32::MAX as i64
-                            && unsafe { libc::kill(pid as i32, 0) } == 0
-                    })
-            }) {
+            if router_marker_alive(home, &path) {
                 return Ok(());
             }
             return Err("已有 Codex IPC 进程，请正常退出 Codex 后再启动".into());
@@ -83,6 +88,10 @@ pub fn ensure_before_launch(home: &Path, executable: &Path) -> Result<(), String
 /// existing official endpoint is always left alone, including startup races.
 pub fn maintain(home: &Path, executable: &Path) -> Result<(), String> {
     let path = home.join("ipc/ipc.sock");
+    // Avoid waking a healthy ClawKit router with a throwaway probe connection.
+    if router_marker_alive(home, &path) {
+        return Ok(());
+    }
     if UnixStream::connect(&path).is_ok() { return Ok(()); }
     if path.exists() {
         use std::os::unix::fs::FileTypeExt;

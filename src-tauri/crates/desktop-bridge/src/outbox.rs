@@ -28,8 +28,16 @@ impl Bridge {
         if self.ledger.has_request(id)? {
             return Err("请求编号已用于直接发送".into());
         }
-        self.queue
-            .add_attachments(id, thread, &message.text, &message.images, &message.files)
+        let receipt = self.queue.add_attachments(
+            id,
+            thread,
+            &message.text,
+            &message.images,
+            &message.files,
+        )?;
+        self.queue_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(receipt)
     }
     pub(crate) fn cancel_queue(&self, params: &Value) -> Result<Value, String> {
         let thread = self.thread(params)?;
@@ -39,14 +47,25 @@ impl Bridge {
             self.queue
                 .mark(id, status["status"].as_str().unwrap_or("unknown"), None)?;
         }
-        self.queue.cancel(id, thread)
+        let receipt = self.queue.cancel(id, thread)?;
+        if !self.queue.has_pending().unwrap_or(true) {
+            self.queue_pending
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        Ok(receipt)
     }
     /// Invoked by the desktop runtime even when the phone is disconnected/backgrounded.
     pub fn drain_queue(&self) -> Result<(), String> {
         if !self.enabled.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
-        for (id, thread, text, images, files) in self.queue.heads()? {
+        let heads = self.queue.heads()?;
+        if heads.is_empty() {
+            self.queue_pending
+                .store(false, std::sync::atomic::Ordering::Release);
+            return Ok(());
+        }
+        for (id, thread, text, images, files) in heads {
             if crate::native::event_ready(&self.home) {
                 let Ok(snapshot)=self.native_subscribe(&thread) else {continue;};
                 if self.ledger.has_request(&id)? {
@@ -98,6 +117,10 @@ impl Bridge {
                     }
                 }
             }
+        }
+        if !self.queue.has_pending().unwrap_or(true) {
+            self.queue_pending
+                .store(false, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }

@@ -30,6 +30,8 @@ mod notification_metadata;
 mod router;
 #[cfg(unix)]
 mod router_launch;
+#[cfg(unix)]
+mod router_wait;
 #[cfg(all(test, unix))]
 mod router_tests;
 pub mod native;
@@ -113,6 +115,7 @@ pub struct Bridge {
     creations: creation::Creations,
     native_creations: native::creation::NativeCreations,
     queue: queue::Queue,
+    queue_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     attachments: attachments::Attachments,
     claude: claude::Claude,
     enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -134,6 +137,10 @@ impl Bridge {
         let ledger = ledger::Ledger::open(storage)?;
         let enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let attachments = attachments::Attachments::open(queue_storage)?;
+        let queue = queue::Queue::open(queue_storage)?;
+        let queue_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            queue.has_pending().unwrap_or(true),
+        ));
         Ok(Self {
             owner_streams: owner_stream::OwnerStreams::new(enabled.clone()),
             output_storage: queue_storage.into(),
@@ -143,7 +150,8 @@ impl Bridge {
             creations: creation::Creations::open(storage)?,
             native_creations: native::creation::NativeCreations::open(queue_storage)?,
             forks: forks::Forks::open(queue_storage)?,
-            queue: queue::Queue::open(queue_storage)?,
+            queue,
+            queue_pending,
             attachments: attachments.clone(),
             search: search::Search::open(queue_storage)?,
             claude: claude::Claude::open(queue_storage, attachments),
@@ -161,6 +169,10 @@ impl Bridge {
 
     pub fn enable_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.enabled.clone()
+    }
+
+    pub fn queue_pending_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.queue_pending.clone()
     }
 
     /// Caller serializes requests per device. IDs are opaque and must be echoed unchanged.

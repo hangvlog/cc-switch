@@ -1,12 +1,16 @@
 //! Start before the official app so its IPC clients share one same-user router.
 //! Never replaces a running Codex endpoint or owns an app-server conversation.
+use crate::router_wait::{self, WakeTx};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
     },
     path::Path,
     sync::{
@@ -33,6 +37,7 @@ pub(super) struct Pending {
 pub(super) struct State {
     pub(super) clients: HashMap<String, Client>,
     pub(super) pending: HashMap<String, Pending>,
+    pub(super) last_disconnect: Option<Instant>,
 }
 type Shared = Arc<Mutex<State>>;
 
@@ -200,6 +205,9 @@ pub(super) fn deliver(items: Vec<(Writer, Value)>) {
 fn disconnect(state: &mut State, id: &str, kind: &str) -> Vec<(Writer, Value)> {
     let mut output = route(state, id, status(id, kind, "disconnected"));
     state.clients.remove(id);
+    if state.clients.is_empty() {
+        state.last_disconnect = Some(Instant::now());
+    }
     let affected: Vec<_> = state
         .pending
         .iter_mut()
@@ -238,7 +246,7 @@ fn peer_pid(stream: &UnixStream) -> Option<i32> {
 #[cfg(not(target_os="macos"))]
 fn peer_pid(_stream: &UnixStream) -> Option<i32> { None }
 
-fn serve(mut stream: UnixStream, state: Shared) -> Result<(), String> {
+fn serve(mut stream: UnixStream, state: Shared, wake: WakeTx) -> Result<(), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -269,13 +277,25 @@ fn serve(mut stream: UnixStream, state: Shared) -> Result<(), String> {
         output.extend(route(&mut state, &id, status(&id, &kind, "connected")));
         output
     };
+    wake.notify();
     deliver(output);
     // Idle sockets consume no CPU. Frame limits bound memory; disconnect terminates the worker.
     stream.set_read_timeout(None).map_err(|e| e.to_string())?;
     loop {
         match read(&mut stream) {
             Ok(value) => {
-                let output = route(&mut state.lock().unwrap(), &id, value);
+                let tracks_deadline = matches!(
+                    value["type"].as_str(),
+                    Some("request" | "client-discovery-response")
+                );
+                let (output, has_pending) = {
+                    let mut guard = state.lock().unwrap();
+                    let output = route(&mut guard, &id, value);
+                    (output, !guard.pending.is_empty())
+                };
+                if tracks_deadline && has_pending {
+                    wake.notify();
+                }
                 deliver(output);
             }
             Err(_) => break,
@@ -285,6 +305,7 @@ fn serve(mut stream: UnixStream, state: Shared) -> Result<(), String> {
         let mut state = state.lock().unwrap();
         disconnect(&mut state, &id, &kind)
     };
+    wake.notify();
     deliver(output);
     Ok(())
 }
@@ -307,16 +328,22 @@ pub fn run(home: &Path, keeper: Option<i32>) -> Result<(), String> {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let (wake_rx, wake_tx) = router_wait::wake_pipe()?;
     let state = Arc::new(Mutex::new(State::default()));
     let marker = directory.join("clawkit-router.json");
-    std::fs::write(&marker,json!({"pid":std::process::id(),"inode":std::fs::symlink_metadata(&path).map_err(|e|e.to_string())?.ino(),"version":1}).to_string()).map_err(|e|e.to_string())?;
-    let connections = Arc::new(AtomicUsize::new(0));
     let inode = std::fs::symlink_metadata(&path)
         .map_err(|e| e.to_string())?
         .ino();
+    std::fs::write(
+        &marker,
+        json!({"pid":std::process::id(),"inode":inode,"version":1}).to_string(),
+    )
+    .map_err(|e| e.to_string())?;
+    let connections = Arc::new(AtomicUsize::new(0));
     let mut last_connected = Instant::now();
     let mut published_pids = Vec::<i32>::new();
     loop {
+        wake_rx.drain();
         while let Ok((stream, _)) = listener.accept() {
             if connections.load(Ordering::Relaxed) >= 128 {
                 continue;
@@ -324,23 +351,27 @@ pub fn run(home: &Path, keeper: Option<i32>) -> Result<(), String> {
             connections.fetch_add(1, Ordering::Relaxed);
             let state = state.clone();
             let connections = connections.clone();
+            let wake = wake_tx.clone();
             std::thread::spawn(move || {
-                let _ = serve(stream, state);
+                let _ = serve(stream, state, wake);
                 connections.fetch_sub(1, Ordering::Relaxed);
             });
         }
-        let output = {
+        let (output, next_deadline, clients_empty, mut pids) = {
+            let now = Instant::now();
             let mut state = state.lock().unwrap();
             if !state.clients.is_empty() {
-                last_connected = Instant::now();
+                last_connected = now;
+            } else if let Some(ts) = state.last_disconnect.take() {
+                last_connected = last_connected.max(ts);
             }
             let expired: Vec<_> = state
                 .pending
                 .iter()
-                .filter(|(_, p)| p.deadline <= Instant::now())
+                .filter(|(_, p)| p.deadline <= now)
                 .map(|(id, _)| id.clone())
                 .collect();
-            expired
+            let output: Vec<_> = expired
                 .into_iter()
                 .filter_map(|id| {
                     let p = state.pending.remove(&id)?;
@@ -353,22 +384,37 @@ pub fn run(home: &Path, keeper: Option<i32>) -> Result<(), String> {
                         ),
                     ))
                 })
-                .collect()
+                .collect();
+            let next_deadline = state.pending.values().map(|p| p.deadline).min();
+            let clients_empty = state.clients.is_empty();
+            let pids: Vec<i32> = state.clients.values().filter_map(|c| c.pid).collect();
+            (output, next_deadline, clients_empty, pids)
         };
         deliver(output);
-        let mut pids: Vec<i32> = state.lock().unwrap().clients.values().filter_map(|c|c.pid).collect();
-        pids.sort_unstable(); pids.dedup();
-        if pids != published_pids && std::fs::symlink_metadata(&path).is_ok_and(|m|m.ino()==inode) {
-            let tmp=marker.with_extension(format!("{}.tmp",std::process::id()));
-            let body=json!({"pid":std::process::id(),"inode":inode,"version":1,"peerPids":pids});
-            if std::fs::write(&tmp,body.to_string()).is_ok() { let _=std::fs::rename(tmp,&marker); }
-            published_pids=pids;
+        pids.sort_unstable();
+        pids.dedup();
+        if pids != published_pids && std::fs::symlink_metadata(&path).is_ok_and(|m| m.ino() == inode) {
+            let tmp = marker.with_extension(format!("{}.tmp", std::process::id()));
+            let body = json!({"pid":std::process::id(),"inode":inode,"version":1,"peerPids":pids});
+            if std::fs::write(&tmp, body.to_string()).is_ok() {
+                let _ = std::fs::rename(tmp, &marker);
+            }
+            published_pids = pids;
         }
-        if last_connected.elapsed() > Duration::from_secs(30)
-            && !keeper.is_some_and(|pid| unsafe { libc::kill(pid,0) } == 0) {
+        if clients_empty
+            && last_connected.elapsed() > Duration::from_secs(30)
+            && !keeper.is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
+        {
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let timeout_ms = router_wait::next_poll_timeout_ms(
+            next_deadline,
+            Instant::now(),
+            clients_empty,
+            last_connected,
+            keeper.is_some(),
+        );
+        router_wait::poll_wait(listener.as_raw_fd(), wake_rx.as_raw_fd(), timeout_ms);
     }
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.ino() == inode) {
         let _ = std::fs::remove_file(path);
