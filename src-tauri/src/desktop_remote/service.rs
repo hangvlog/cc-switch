@@ -198,11 +198,33 @@ fn start() -> Result<(), String> {
     if loaded && unchanged && current.as_ref().is_some_and(|v| v["version"] == VERSION) {
         return Ok(());
     }
-    if loaded && !ctl(&["bootout", &target()]) {
-        return Err("旧后台服务尚未退出，请稍后重试".into());
+    if loaded {
+        let _ = ctl(&["bootout", &target()]);
+        // launchctl bootout tears down asynchronously; wait until both the
+        // launchd job slot and service.lock are released before bootstrapping.
+        for _ in 0..50 {
+            if !ctl(&["print", &target()]) && !daemon_lock_held_at(&storage()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if ctl(&["print", &target()]) {
+            return Err("旧后台服务尚未退出，请稍后重试".into());
+        }
     }
     write_private(&path, text.as_bytes())?;
-    if !ctl(&["bootstrap", &domain(), &path.to_string_lossy()]) {
+    let plist_str = path.to_string_lossy();
+    let mut bootstrapped = false;
+    for attempt in 0..10 {
+        if ctl(&["bootstrap", &domain(), &plist_str]) || ctl(&["print", &target()]) {
+            bootstrapped = true;
+            break;
+        }
+        if attempt < 9 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    if !bootstrapped {
         return Err("系统未能启动远程后台服务".into());
     }
     for _ in 0..50 {
@@ -221,11 +243,14 @@ pub(super) fn set_enabled(value: bool) -> Result<Value, String> {
             account.active_credentials().map(|_| false).map_err(|_| error)
         })?;
     }
+    let was_enabled = enabled();
     write_private(&preference(), if value { b"true" } else { b"false" })?;
     if value {
         if let Err(e) = start() {
-            let _ = write_private(&preference(), b"false");
-            let _ = ctl(&["bootout", &target()]);
+            if !was_enabled {
+                let _ = write_private(&preference(), b"false");
+                let _ = ctl(&["bootout", &target()]);
+            }
             return Err(e);
         }
     } else {
@@ -269,7 +294,17 @@ fn daemon() -> Result<(), String> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(storage().join("service.lock"))
         .map_err(|_| "后台服务锁不可用")?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let mut locked = false;
+    for attempt in 0..10 {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            locked = true;
+            break;
+        }
+        if attempt < 9 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if !locked {
         return Ok(());
     }
     let router_exe = std::env::current_exe().map_err(|_| "无法定位后台程序")?;
