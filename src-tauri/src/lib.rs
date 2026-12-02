@@ -557,6 +557,13 @@ pub fn run() {
 
                 if settings.minimize_to_tray_on_close {
                     api.prevent_close();
+                    #[cfg(target_os = "macos")]
+                    if window.label() == "main" && settings.release_window_on_close {
+                        match lightweight::enter_lightweight_mode(window.app_handle()) {
+                            Ok(()) => return,
+                            Err(error) => log::warn!("关闭时释放主窗口失败: {error}"),
+                        }
+                    }
                     let _ = window.hide();
                     log::info!("关闭请求已处理：最小化到托盘");
                     #[cfg(target_os = "windows")]
@@ -730,6 +737,8 @@ pub fn run() {
                         db_version: Some(version),
                         supported_version: Some(crate::database::SCHEMA_VERSION),
                     });
+                    #[cfg(target_os = "macos")]
+                    lightweight::ensure_main_window(app.handle())?;
                     // 主窗口默认 visible:false，恢复界面必须强制显示
                     if let Some(window) = app.get_webview_window("main") {
                         #[cfg(target_os = "windows")]
@@ -1549,6 +1558,14 @@ pub fn run() {
 
             // 静默启动：根据设置决定是否显示主窗口
             let settings = crate::settings::get_settings();
+            #[cfg(target_os = "macos")]
+            if !startup_deeplink && (settings.lightweight_mode
+                || (settings.release_window_on_close && settings.silent_startup))
+            {
+                lightweight::enter_lightweight_mode(app.handle())?;
+            } else {
+                lightweight::ensure_main_window(app.handle())?;
+            }
             if let Some(window) = app.get_webview_window("main") {
                 // 在窗口首次显示前同步装饰状态，避免前端加载后再切换导致标题栏闪烁
                 // Linux：由设置决定（解决 Wayland 下系统窗口按钮不可用的问题）
@@ -2042,8 +2059,18 @@ pub fn run() {
             commands::is_lightweight_mode,
         ]);
 
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    let context = {
+        let mut context = context;
+        // Decide whether to create the main WebView after loading this user's settings.
+        if let Some(main) = context.config_mut().app.windows.iter_mut().find(|w| w.label == "main") {
+            main.create = false;
+        }
+        context
+    };
     let app = builder
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running tauri application");
 
     app.run(|app_handle, event| {

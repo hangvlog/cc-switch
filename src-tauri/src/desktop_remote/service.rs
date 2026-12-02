@@ -253,7 +253,15 @@ fn daemon() -> Result<(), String> {
             v.to_string().as_bytes(),
         )
     };
-    tauri::async_runtime::block_on(async {
+    // The headless process multiplexes sockets and timers. Database, router and
+    // dispatch work already uses spawn_blocking; do not start one worker per CPU.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("创建远控运行时失败: {e}"))?;
+    tauri::async_runtime::set(runtime.handle().clone());
+    runtime.block_on(async {
         let mut retry = 0;
         while enabled() {
             // Prepare only an absent/stale endpoint; never replace a live official router.

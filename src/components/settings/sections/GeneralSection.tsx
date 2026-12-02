@@ -11,7 +11,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-import { isLinux } from "@/lib/platform";
+import { isLinux, isMac } from "@/lib/platform";
 import { TerminalSelect } from "@/components/settings/TerminalSettings";
 import {
   SettingsBlock,
@@ -216,6 +216,19 @@ export function GeneralSection({
               void onAutoSave({ minimizeToTrayOnClose: value })
             }
           />
+          {isMac() && settings.minimizeToTrayOnClose && (
+            <SettingsSwitchRow
+              label={t("settings.releaseWindowOnClose")}
+              help={{
+                title: t("settings.releaseWindowOnClose"),
+                body: t("settings.releaseWindowOnCloseHelp"),
+              }}
+              checked={!!settings.releaseWindowOnClose}
+              onCheckedChange={(value) =>
+                void onAutoSave({ releaseWindowOnClose: value })
+              }
+            />
+          )}
           {/* Linux（AppIndicator）只能出原生菜单，没得选 */}
           {!isLinux() && (
             <SettingsRow

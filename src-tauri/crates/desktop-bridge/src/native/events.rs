@@ -4,13 +4,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EVENTS: usize = 4096;
+const REPLAY_PAGE_BYTES: usize = 512 * 1024;
 const MAX_PENDING_BYTES: usize = 512 * 1024;
 
 pub(super) struct Events {
     pub epoch: String,
     seq: u64,
     bytes: usize,
-    retained: VecDeque<(u64, Value, usize)>,
+    retained: VecDeque<(u64, Box<str>)>,
     pending: HashMap<String, Value>,
     answered: HashSet<String>,
     answered_order: VecDeque<String>,
@@ -41,12 +42,12 @@ impl Events {
             // Auth refresh, attestation and dynamic tool execution remain desktop-only.
             if !human_request(method) { return; }
             if method == "mcpServer/elicitation/request" && !super::responses::remote_form(message) {
-                self.push(json!({"method":"thread/desktopActionRequired","params":{
+                self.push(&json!({"method":"thread/desktopActionRequired","params":{
                     "threadId":message["params"]["threadId"],"reason":"请在电脑完成身份验证"}}));
                 return;
             }
             if self.pending.len() >= 128 || self.pending.values().map(|v|v.to_string().len()).sum::<usize>() + message.to_string().len() > MAX_PENDING_BYTES {
-                self.push(json!({"method":"thread/desktopActionRequired","params":{
+                self.push(&json!({"method":"thread/desktopActionRequired","params":{
                     "threadId":message["params"]["threadId"],"reason":"待处理请求过多或过大，请在电脑处理"}}));
                 return;
             }
@@ -65,16 +66,20 @@ impl Events {
                 && r["params"]["turnId"]==message["params"]["turn"]["id"]).map(|r|r["id"].clone()).collect();
             for id in ids {self.resolve(&id);}
         }
-        self.push(message.clone());
+        self.push(message);
     }
 
-    fn push(&mut self, value: Value) {
+    fn push(&mut self, message: &Value) {
         self.seq += 1;
-        let size = value.to_string().len();
-        self.bytes += size;
-        self.retained.push_back((self.seq, value, size));
+        // Idle relays retain up to 4096 messages. Keep compact wire JSON instead
+        // of an allocated object tree per message. Only the requested page is decoded.
+        let payload = message.to_string().into_boxed_str();
+        self.bytes += payload.len();
+        self.retained.push_back((self.seq, payload));
         while self.bytes > MAX_BYTES || self.retained.len() > MAX_EVENTS {
-            if let Some((_, _, size)) = self.retained.pop_front() { self.bytes -= size; }
+            if let Some((_, removed)) = self.retained.pop_front() {
+                self.bytes -= removed.len();
+            }
         }
     }
 
@@ -86,9 +91,12 @@ impl Events {
         let mut size = 0;
         let mut events = Vec::new();
         if !reset {
-            for (seq, value, bytes) in self.retained.iter().filter(|v| v.0 > cursor) {
-                if size + bytes > 512 * 1024 { break; }
-                events.push(json!({"seq":seq,"message":value})); size += bytes;
+            for (seq, payload) in self.retained.iter().filter(|v| v.0 > cursor) {
+                if size + payload.len() > REPLAY_PAGE_BYTES { break; }
+                // Every payload was serialized from a Value by push().
+                let message: Value = serde_json::from_str(payload).expect("stored replay JSON");
+                events.push(json!({"seq": seq, "message": message}));
+                size += payload.len();
                 if events.len() >= 128 { break; }
             }
         }
@@ -155,7 +163,7 @@ impl Events {
             while self.answered_order.len() > MAX_EVENTS {
                 if let Some(key) = self.answered_order.pop_front() { self.answered.remove(&key); }
             }
-            self.push(json!({"method":"serverRequest/resolved","params":{"requestId":id,"threadId":original["params"]["threadId"]}}));
+            self.push(&json!({"method":"serverRequest/resolved","params":{"requestId":id,"threadId":original["params"]["threadId"]}}));
         }
     }
 
