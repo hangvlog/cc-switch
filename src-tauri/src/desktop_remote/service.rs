@@ -73,10 +73,11 @@ fn xml(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 fn plist(exe: &Path) -> String {
-    let mut env = vec![(
-        "CODEX_HOME".to_string(),
-        codex_home().to_string_lossy().into_owned(),
-    )];
+    let mut env = vec![
+        ("CODEX_HOME".to_owned(), codex_home().to_string_lossy().into_owned()),
+        ("MallocNanoZone".to_owned(), "0".to_owned()),
+        ("MallocMaxMagazines".to_owned(), "1".to_owned()),
+    ];
     // Explicit non-secret endpoint/profile configuration only. Credentials stay in the SSO file.
     for name in [
         "CC_SWITCH_TEST_HOME",

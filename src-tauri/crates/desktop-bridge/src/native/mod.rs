@@ -21,6 +21,8 @@ mod endpoint;
 #[path="endpoint_windows.rs"]
 pub(crate) mod endpoint;
 pub use runtime::maybe_run_adapter;
+#[cfg(unix)]
+pub(crate) use runtime::run_inherited_relay;
 #[cfg(target_os = "macos")]
 pub mod ordinary_launch;
 

@@ -43,3 +43,5 @@ Rollback: disable the service, restore 3.19.55, then enable its in-process remot
 在设置中开启手机远控，关闭桌面的「开机自启」「关闭时最小化到托盘」及静默启动，并退出轻量模式。远控有自己的用户登录 LaunchAgent。手动打开应用会显示主窗口并运行托盘、会话用量同步及备份检查，关闭窗口会正常退出桌面进程。此时桌面代理也会按正常退出流程断开。
 
 手机离线时保留认证、中继心跳、待发队列与本机回放。手机在线后启动事件订阅，重新获取回放位置与待处理请求。集成 Mac 包的 IPC 路由与 Codex 会话中继使用独立的小型可执行文件。已有连接在其原进程内继续，直到使用者自然退出。macOS 对可压缩的回放记录使用系统 LZ4，条数、原始字节预算、分页和重置规则维持原协议，超出单页的事件仅保留原始长度与序号。
+
+3.20.14 的 Mac 集成包单独构建 IPC 辅助程序，使用 `cargo build --release --locked --no-default-features --bin clawkit-ipc`（工作目录 `src-tauri/crates/desktop-bridge`），再将二进制通过 `CLAWKIT_IPC_BINARY` 传给打包脚本。辅助程序无需加载 AppKit 或辅助功能框架。远控 LaunchAgent 和独立 IPC 子进程使用面向低并发的系统内存分配器设置；桌面界面以及用户的 Codex 引擎沿用自己的设置。

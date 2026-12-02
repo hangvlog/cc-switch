@@ -52,7 +52,7 @@ mod unread;
 mod launch_cli;
 
 #[cfg(unix)]
-fn ipc_executable(desktop: &Path) -> PathBuf {
+fn ipc_command(desktop: &Path) -> std::process::Command {
     // Ordinary (non-integrated) builds keep the same entry points in the main binary.
     #[cfg(target_os = "macos")]
     if desktop.file_name().is_some_and(|name| name == "cc-switch")
@@ -60,10 +60,22 @@ fn ipc_executable(desktop: &Path) -> PathBuf {
     {
         let helper = desktop.with_file_name("clawkit-ipc");
         if helper.is_file() {
-            return helper;
+            let mut command = std::process::Command::new(helper);
+            command.env("MallocNanoZone", "0").env("MallocMaxMagazines", "1");
+            return command;
         }
     }
-    desktop.into()
+    std::process::Command::new(desktop)
+}
+
+/// Entry points for the integrated headless helper. Avoid linking GUI adapters.
+#[cfg(unix)]
+pub fn run_ipc_helper() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--clawkit-ipc-router") => router_launch::maybe_run(),
+        Some("--clawkit-engine-relay") => native::run_inherited_relay(),
+        _ => {}
+    }
 }
 
 #[cfg(unix)]

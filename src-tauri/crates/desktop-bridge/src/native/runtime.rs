@@ -24,17 +24,22 @@ type Input = Arc<Mutex<Option<EngineInput>>>;
 type DesktopOutput = Arc<Mutex<std::io::Stdout>>;
 type EventState = Arc<Mutex<super::events::Events>>;
 
+#[cfg(unix)]
+pub(crate) fn run_inherited_relay() -> ! {
+    let result = std::env::args_os().nth(2).map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| "远控收发目录无效".to_owned())
+        .and_then(|home| {
+            let (input, output) = super::sidecar::inherited()?;
+            run_relay(input, output, &home)
+        });
+    std::process::exit(if result.is_ok() { 0 } else { 2 });
+}
+
 pub fn maybe_run_adapter() {
     #[cfg(unix)]
     if std::env::args().nth(1).as_deref() == Some("--clawkit-engine-relay") {
-        let result = std::env::args_os().nth(2).map(PathBuf::from)
-            .filter(|home| home.is_absolute())
-            .ok_or_else(|| "远控收发目录无效".to_owned())
-            .and_then(|home| {
-                let (input, output) = super::sidecar::inherited()?;
-                run_relay(input, output, &home)
-            });
-        std::process::exit(if result.is_ok() { 0 } else { 2 });
+        run_inherited_relay();
     }
     // The GUI and service inherit login-session variables too. They must never
     // be mistaken for a Codex CLI invocation after ordinary-launch opt-in.
