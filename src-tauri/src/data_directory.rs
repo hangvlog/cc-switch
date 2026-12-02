@@ -1,6 +1,7 @@
 //! One-time, copy-only migration from CC Switch into ClawKit-owned storage.
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -24,14 +25,41 @@ pub(crate) fn initialize(app: &tauri::AppHandle) -> Result<(), AppError> {
     isolate_inherited_device_state(&crate::config::get_device_dir())
 }
 
-fn migrate_from_cc_switch(app: &tauri::AppHandle, dest: &Path) -> Result<(), AppError> {
+fn resolve_legacy_sources(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf), AppError> {
     let home = crate::config::get_home_dir();
     let source = match crate::app_store::legacy_app_config_dir(app)? {
         Some(path) => path,
         None => legacy_default(&home),
     };
-    migrate(&source, &home.join(".cc-switch/settings.json"), dest)?;
+    Ok((source, home.join(".cc-switch/settings.json")))
+}
+
+fn migrate_from_cc_switch(app: &tauri::AppHandle, dest: &Path) -> Result<(), AppError> {
+    let (source, legacy_settings) = resolve_legacy_sources(app)?;
+    migrate(&source, &legacy_settings, dest)?;
     Ok(())
+}
+
+/// 在设置页写入自定义目录覆盖前复核可用性，避免写入 `app_paths.json` 后下次启动死锁。
+pub(crate) fn validate_override_destination(
+    app: &tauri::AppHandle,
+    dest: &Path,
+) -> Result<(), AppError> {
+    let (source, legacy_settings) = resolve_legacy_sources(app)?;
+    validate_switch_target(dest, &source, &legacy_settings)
+}
+
+pub(crate) fn validate_switch_target(
+    dest: &Path,
+    source: &Path,
+    legacy_settings: &Path,
+) -> Result<(), AppError> {
+    validate_destination(dest)?;
+    if dest.join(MARKER).exists() || dest.join("clawkit.db").exists() {
+        return Ok(());
+    }
+    let has_legacy_source = source.exists() || legacy_settings.exists();
+    inspect_destination_for_init(dest, has_legacy_source).map(|_| ())
 }
 
 /// 3.20.0 之前的 ClawKit 从不写设备模式状态；目录里已有的 `live-state.json` 只能是首次迁移
@@ -77,6 +105,12 @@ pub(crate) fn validate_destination(path: &Path) -> Result<(), AppError> {
     if !path.is_absolute() {
         return Err(AppError::Config("ClawKit 数据目录必须使用绝对路径".into()));
     }
+    if path.exists() && !path.is_dir() {
+        return Err(AppError::Config(format!(
+            "ClawKit 数据目录路径不是文件夹：{}",
+            path.display()
+        )));
+    }
     let canonical = if path.exists() {
         fs::canonicalize(path).map_err(|e| AppError::io(path, e))?
     } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
@@ -101,6 +135,109 @@ pub(crate) fn validate_destination(path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+#[derive(Default)]
+struct DestEntries {
+    os_noise: Vec<PathBuf>,
+    crash_logs: Vec<PathBuf>,
+    preinit_clawkit: Vec<String>,
+    unknown: Vec<String>,
+}
+
+fn is_os_metadata_noise(name: &str) -> bool {
+    matches!(name, ".DS_Store" | "._.DS_Store" | ".localized")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
+fn is_crash_log_file(name: &str) -> bool {
+    name == "crash.log"
+        || name
+            .strip_prefix("crash.log.")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_preinit_clawkit_entry(name: &str, is_dir: bool) -> bool {
+    if is_dir {
+        matches!(name, "logs" | "desktop-remote")
+    } else {
+        matches!(name, "settings.json" | DEVICE_STATE_MARKER)
+    }
+}
+
+fn format_entry_preview(entries: &[String]) -> String {
+    const MAX_PREVIEW: usize = 5;
+    let mut sorted: Vec<&str> = entries.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    if sorted.len() <= MAX_PREVIEW {
+        sorted.join(", ")
+    } else {
+        format!(
+            "{} 等 {} 项",
+            sorted[..MAX_PREVIEW].join(", "),
+            sorted.len()
+        )
+    }
+}
+
+fn inspect_destination_for_init(
+    dest: &Path,
+    has_legacy_source: bool,
+) -> Result<DestEntries, AppError> {
+    let mut entries = DestEntries::default();
+    if !dest.exists() {
+        return Ok(entries);
+    }
+    for entry in fs::read_dir(dest).map_err(|e| AppError::io(dest, e))? {
+        let entry = entry.map_err(|e| AppError::io(dest, e))?;
+        let file_type = entry.file_type().map_err(|e| AppError::io(dest, e))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if file_type.is_symlink() {
+            entries.unknown.push(name);
+        } else if file_type.is_file() && is_os_metadata_noise(&name) {
+            entries.os_noise.push(entry.path());
+        } else if file_type.is_file() && is_crash_log_file(&name) {
+            entries.crash_logs.push(entry.path());
+        } else if is_preinit_clawkit_entry(&name, file_type.is_dir()) {
+            entries.preinit_clawkit.push(name);
+        } else {
+            entries.unknown.push(name);
+        }
+    }
+
+    if !entries.unknown.is_empty() {
+        return Err(AppError::Config(format!(
+            "ClawKit 目标目录非空且未完成迁移，检测到以下文件：{}。请先保全并检查目录：{}",
+            format_entry_preview(&entries.unknown),
+            dest.display()
+        )));
+    }
+    if has_legacy_source && !entries.preinit_clawkit.is_empty() {
+        return Err(AppError::Config(format!(
+            "检测到旧版 CC Switch 数据需要迁移，但 ClawKit 目标目录已包含以下文件：{}。为避免覆盖现有配置，请先保全并检查目录：{}",
+            format_entry_preview(&entries.preinit_clawkit),
+            dest.display()
+        )));
+    }
+    Ok(entries)
+}
+
+fn write_marker_atomic(dir: &Path, record: &Value) -> Result<(), AppError> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".clawkit-marker-")
+        .tempfile_in(dir)
+        .map_err(|e| AppError::io(dir, e))?;
+    let bytes = serde_json::to_vec_pretty(record).unwrap();
+    tmp.as_file_mut()
+        .write_all(&bytes)
+        .and_then(|_| tmp.as_file_mut().sync_all())
+        .map_err(|e| AppError::io(tmp.path(), e))?;
+    private_permissions(tmp.path(), false)?;
+    let marker = dir.join(MARKER);
+    tmp.persist(&marker)
+        .map_err(|e| AppError::io(&marker, e.error))?;
+    Ok(())
+}
+
 pub(crate) fn migrate(
     source: &Path,
     legacy_settings: &Path,
@@ -110,17 +247,24 @@ pub(crate) fn migrate(
     if dest.join(MARKER).exists() || dest.join("clawkit.db").exists() {
         return Ok(false); // Never merge or overwrite an established ClawKit profile.
     }
-    if dest.exists()
-        && fs::read_dir(dest)
-            .map_err(|e| AppError::io(dest, e))?
-            .next()
-            .is_some()
-    {
-        return Err(AppError::Config(format!(
-            "ClawKit 目标目录非空且未完成迁移，请先保全并检查目录：{}",
-            dest.display()
-        )));
+    let has_legacy_source = source.exists() || legacy_settings.exists();
+    let existing = inspect_destination_for_init(dest, has_legacy_source)?;
+
+    // 无旧版迁移源且目标目录已存在（仅含可保留的 ClawKit 预置文件或系统元数据）：就地写入标记，避免误删或拒绝启动。
+    if !has_legacy_source && dest.exists() {
+        private_permissions(dest, true)?;
+        let record = json!({
+            "version": 1,
+            "source": source,
+            "database": "clawkit.db",
+            "completedAt": chrono::Utc::now().to_rfc3339(),
+            "sourcePreserved": true,
+            "cloudSyncRequiresReview": false,
+        });
+        write_marker_atomic(dest, &record)?;
+        return Ok(true);
     }
+
     let parent = dest
         .parent()
         .ok_or_else(|| AppError::Config("数据目录缺少父目录".into()))?;
@@ -151,9 +295,25 @@ pub(crate) fn migrate(
         copy_file(legacy_settings, &stage.path().join("settings.json"))?;
     }
     isolate_sync_settings(&stage.path().join("settings.json"))?;
-    let record = json!({"version":1,"source":source,"database":"clawkit.db",
-        "completedAt":chrono::Utc::now().to_rfc3339(),"sourcePreserved":true,
-        "cloudSyncRequiresReview":true});
+    for crash_log in &existing.crash_logs {
+        if let Some(name) = crash_log.file_name() {
+            let mut target = stage.path().join(name);
+            if target.exists() {
+                target = stage
+                    .path()
+                    .join(format!("{}.pre-migration", name.to_string_lossy()));
+            }
+            copy_file(crash_log, &target)?;
+        }
+    }
+    let record = json!({
+        "version": 1,
+        "source": source,
+        "database": "clawkit.db",
+        "completedAt": chrono::Utc::now().to_rfc3339(),
+        "sourcePreserved": true,
+        "cloudSyncRequiresReview": has_legacy_source,
+    });
     let marker = stage.path().join(MARKER);
     fs::write(&marker, serde_json::to_vec_pretty(&record).unwrap())
         .map_err(|e| AppError::io(&marker, e))?;
@@ -161,6 +321,11 @@ pub(crate) fn migrate(
     // Publish only after every file and the consistent SQLite snapshot succeeded.
     // An interrupted copy leaves the destination absent; a later launch retries.
     if dest.exists() {
+        for path in existing.os_noise.iter().chain(existing.crash_logs.iter()) {
+            if path.exists() {
+                fs::remove_file(path).map_err(|e| AppError::io(path, e))?;
+            }
+        }
         fs::remove_dir(dest).map_err(|e| AppError::io(dest, e))?; // Only an empty destination.
     }
     fs::rename(stage.path(), dest).map_err(|e| AppError::io(dest, e))?;

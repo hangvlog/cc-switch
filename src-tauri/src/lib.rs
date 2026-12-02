@@ -599,8 +599,11 @@ pub fn run() {
                 match data_directory::initialize(app.handle()) {
                     Ok(()) => break,
                     Err(error) => {
-                        if !show_database_init_error_dialog(
-                            app.handle(), &crate::config::get_app_database_path(), &error.to_string(),
+                        if !show_data_directory_init_error_dialog(
+                            app.handle(),
+                            &crate::config::get_app_config_dir(),
+                            crate::app_store::get_app_config_dir_override().is_some(),
+                            &error.to_string(),
                         ) {
                             std::process::exit(1);
                         }
@@ -2369,6 +2372,79 @@ fn show_migration_error_dialog(app: &tauri::AppHandle, error: &str) -> bool {
 
     // 使用 blocking_show 同步等待用户响应
     // OkCancelCustom: 第一个按钮（重试）返回 true，第二个按钮（退出）返回 false
+    app.dialog()
+        .message(&message)
+        .title(title)
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            retry_text.to_string(),
+            exit_text.to_string(),
+        ))
+        .blocking_show()
+}
+
+/// 显示数据目录初始化/首次迁移失败对话框
+/// 返回 true 表示用户选择重试，false 表示用户选择退出
+fn show_data_directory_init_error_dialog(
+    app: &tauri::AppHandle,
+    data_dir: &std::path::Path,
+    has_override: bool,
+    error: &str,
+) -> bool {
+    let title = if is_chinese_locale() {
+        "数据目录初始化失败"
+    } else {
+        "Data Directory Initialization Failed"
+    };
+
+    let override_hint_zh = if has_override {
+        "\n3) 当前启用了自定义数据目录覆盖（app_paths.json），如路径有误可清空覆盖配置后恢复默认目录"
+    } else {
+        ""
+    };
+    let override_hint_en = if has_override {
+        "\n3) A custom data directory override (app_paths.json) is active; clear it to fall back to the default directory"
+    } else {
+        ""
+    };
+
+    let message = if is_chinese_locale() {
+        format!(
+            "初始化或迁移 ClawKit 数据目录时发生错误：\n\n{error}\n\n\
+            目标数据目录：\n{dir}\n\n\
+            您的数据尚未丢失，应用不会自动删除或覆盖目录中的任何文件。\n\n\
+            建议：\n\
+            1) 检查并备份该目录中的现有文件，移走无关文件后重试\n\
+            2) 若正从 CC Switch 迁移，请确认目标目录为空且已关闭 CC Switch{override_hint_zh}\n\n\
+            点击「重试」重新尝试初始化\n\
+            点击「退出」关闭程序",
+            dir = data_dir.display()
+        )
+    } else {
+        format!(
+            "An error occurred while initializing or migrating the ClawKit data directory:\n\n{error}\n\n\
+            Target data directory:\n{dir}\n\n\
+            Your data is NOT lost - the app will not delete or overwrite any files in this directory.\n\n\
+            Suggestions:\n\
+            1) Inspect and back up existing files in this directory, then move unrelated files away\n\
+            2) If migrating from CC Switch, make sure the target directory is empty and CC Switch is closed{override_hint_en}\n\n\
+            Click 'Retry' to attempt initialization again\n\
+            Click 'Exit' to close the program",
+            dir = data_dir.display()
+        )
+    };
+
+    let retry_text = if is_chinese_locale() {
+        "重试"
+    } else {
+        "Retry"
+    };
+    let exit_text = if is_chinese_locale() {
+        "退出"
+    } else {
+        "Exit"
+    };
+
     app.dialog()
         .message(&message)
         .title(title)

@@ -1708,3 +1708,100 @@ fn inherited_cc_switch_device_state_is_isolated_once() {
         "{}"
     );
 }
+
+#[test]
+fn clawkit_directory_init_allows_preexisting_settings_without_legacy_source() {
+    use crate::data_directory::{migrate, validate_switch_target};
+    let home = tempfile::tempdir().unwrap();
+    let missing_old = home.path().join(".cc-switch");
+    let dest = home.path().join(".clawkit");
+    std::fs::create_dir_all(dest.join("logs")).unwrap();
+    let fixture_settings = r#"{"releaseWindowOnClose": true, "showInTray": true}"#;
+    std::fs::write(dest.join("settings.json"), fixture_settings).unwrap();
+    std::fs::write(dest.join(".DS_Store"), "finder-meta").unwrap();
+
+    validate_switch_target(&dest, &missing_old, &missing_old.join("settings.json")).unwrap();
+    assert!(migrate(&missing_old, &missing_old.join("settings.json"), &dest).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dest.join("settings.json")).unwrap(),
+        fixture_settings
+    );
+    assert!(dest.join("logs").is_dir());
+    let marker: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dest.join("clawkit-storage-v1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["cloudSyncRequiresReview"], false);
+    assert!(!migrate(&missing_old, &missing_old.join("settings.json"), &dest).unwrap());
+
+    // Unknown user files still block even without a legacy source, and are named in the error.
+    let unknown_dest = home.path().join("unknown-dest");
+    std::fs::create_dir(&unknown_dest).unwrap();
+    std::fs::write(unknown_dest.join("notes.txt"), "keep").unwrap();
+    let err = migrate(&missing_old, &missing_old.join("settings.json"), &unknown_dest)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("notes.txt"), "unexpected error: {err}");
+    assert_eq!(
+        std::fs::read_to_string(unknown_dest.join("notes.txt")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn clawkit_directory_migration_ignores_os_noise_and_preserves_crash_logs() {
+    use crate::data_directory::{migrate, validate_switch_target};
+    let home = tempfile::tempdir().unwrap();
+    let old = home.path().join(".cc-switch");
+    std::fs::create_dir_all(&old).unwrap();
+    let conn = rusqlite::Connection::open(old.join("cc-switch.db")).unwrap();
+    conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('ok');")
+        .unwrap();
+    drop(conn);
+    std::fs::write(old.join("crash.log"), "legacy-crash").unwrap();
+
+    let dest = home.path().join(".clawkit");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join(".DS_Store"), "finder").unwrap();
+    std::fs::write(dest.join("Thumbs.db"), "explorer").unwrap();
+    std::fs::write(dest.join("crash.log"), "preinit-crash").unwrap();
+
+    validate_switch_target(&dest, &old, &old.join("settings.json")).unwrap();
+    assert!(migrate(&old, &old.join("settings.json"), &dest).unwrap());
+    let migrated = rusqlite::Connection::open(dest.join("clawkit.db")).unwrap();
+    assert_eq!(
+        migrated
+            .query_row("SELECT v FROM t", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    assert!(!dest.join(".DS_Store").exists());
+    assert!(!dest.join("Thumbs.db").exists());
+    assert_eq!(
+        std::fs::read_to_string(dest.join("crash.log")).unwrap(),
+        "legacy-crash"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join("crash.log.pre-migration")).unwrap(),
+        "preinit-crash"
+    );
+
+    // When legacy data exists, a pre-existing settings.json in dest is still protected from clobbering.
+    let conflict_settings = home.path().join("conflict-settings");
+    std::fs::create_dir(&conflict_settings).unwrap();
+    std::fs::write(conflict_settings.join("settings.json"), r#"{"keep":true}"#).unwrap();
+    let err = validate_switch_target(&conflict_settings, &old, &old.join("settings.json"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("settings.json"), "unexpected error: {err}");
+    assert!(migrate(&old, &old.join("settings.json"), &conflict_settings).is_err());
+    assert_eq!(
+        std::fs::read_to_string(conflict_settings.join("settings.json")).unwrap(),
+        r#"{"keep":true}"#
+    );
+
+    // Regular file paths are rejected as destination directories.
+    let regular_file = home.path().join("not-a-dir");
+    std::fs::write(&regular_file, "x").unwrap();
+    assert!(validate_switch_target(&regular_file, &old, &old.join("settings.json")).is_err());
+}
