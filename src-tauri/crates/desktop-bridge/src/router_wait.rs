@@ -1,6 +1,7 @@
 //! Event-driven waiting helpers for the Unix IPC router.
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -88,6 +89,24 @@ pub(super) fn next_poll_timeout_ms(
     } else {
         idle_remaining.as_millis().clamp(1, 30_000) as libc::c_int
     }
+}
+
+pub(super) fn keeper_status_alive(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value["serviceRunning"] == true
+        && value["pid"].as_i64().is_some_and(|pid| {
+            pid > 1 && pid <= i32::MAX as i64 && unsafe { libc::kill(pid as i32, 0) } == 0
+        })
+}
+
+pub(super) fn keeper_alive(keeper: Option<i32>, keeper_status: Option<&Path>) -> bool {
+    keeper.is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
+        || keeper_status.is_some_and(keeper_status_alive)
 }
 
 pub(super) fn poll_wait(listener_fd: RawFd, wake_fd: RawFd, timeout_ms: libc::c_int) {

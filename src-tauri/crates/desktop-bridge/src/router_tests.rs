@@ -159,3 +159,27 @@ fn detach_session_places_child_in_own_session_and_process_group() {
     assert_eq!(child_sid, pid);
     assert_ne!(child_pgid, my_pgid);
 }
+
+#[test]
+fn keeper_status_tracks_reloaded_service_pid_after_original_keeper_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = dir.path().join("service-status.json");
+    let live_pid = std::process::id() as i32;
+    let dead_pid = i32::MAX - 1;
+    std::fs::write(
+        &status,
+        json!({"pid": live_pid, "serviceRunning": true}).to_string(),
+    )
+    .unwrap();
+    assert!(crate::router_wait::keeper_status_alive(&status));
+    assert!(crate::router_wait::keeper_alive(Some(dead_pid), Some(&status)));
+
+    std::fs::write(
+        &status,
+        json!({"pid": live_pid, "serviceRunning": false}).to_string(),
+    )
+    .unwrap();
+    assert!(!crate::router_wait::keeper_status_alive(&status));
+    assert!(!crate::router_wait::keeper_alive(Some(dead_pid), Some(&status)));
+    assert!(crate::router_wait::keeper_alive(Some(live_pid), Some(&status)));
+}

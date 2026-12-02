@@ -310,7 +310,7 @@ fn serve(mut stream: UnixStream, state: Shared, wake: WakeTx) -> Result<(), Stri
     Ok(())
 }
 
-pub fn run(home: &Path, keeper: Option<i32>) -> Result<(), String> {
+pub fn run(home: &Path, keeper: Option<i32>, keeper_status: Option<&Path>) -> Result<(), String> {
     let directory = home.join("ipc");
     if !directory.exists() {
         std::fs::DirBuilder::new()
@@ -341,6 +341,7 @@ pub fn run(home: &Path, keeper: Option<i32>) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let connections = Arc::new(AtomicUsize::new(0));
     let mut last_connected = Instant::now();
+    let mut keeper_lost_at: Option<Instant> = None;
     let mut published_pids = Vec::<i32>::new();
     loop {
         wake_rx.drain();
@@ -401,19 +402,36 @@ pub fn run(home: &Path, keeper: Option<i32>) -> Result<(), String> {
             }
             published_pids = pids;
         }
-        if clients_empty
-            && last_connected.elapsed() > Duration::from_secs(30)
-            && !keeper.is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
-        {
-            break;
+        let has_keeper = keeper.is_some() || keeper_status.is_some();
+        if !clients_empty {
+            keeper_lost_at = None;
+        } else if last_connected.elapsed() > Duration::from_secs(30) {
+            if !has_keeper {
+                break;
+            }
+            if router_wait::keeper_alive(keeper, keeper_status) {
+                keeper_lost_at = None;
+            } else {
+                let lost_at = *keeper_lost_at.get_or_insert_with(Instant::now);
+                if lost_at.elapsed() >= Duration::from_secs(5) {
+                    break;
+                }
+            }
         }
-        let timeout_ms = router_wait::next_poll_timeout_ms(
+        let mut timeout_ms = router_wait::next_poll_timeout_ms(
             next_deadline,
             Instant::now(),
             clients_empty,
             last_connected,
-            keeper.is_some(),
+            has_keeper,
         );
+        if let Some(lost_at) = keeper_lost_at {
+            let grace = Duration::from_secs(5)
+                .saturating_sub(lost_at.elapsed())
+                .as_millis()
+                .clamp(1, 5_000) as libc::c_int;
+            timeout_ms = if timeout_ms < 0 { grace } else { timeout_ms.min(grace) };
+        }
         router_wait::poll_wait(listener.as_raw_fd(), wake_rx.as_raw_fd(), timeout_ms);
     }
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.ino() == inode) {

@@ -13,8 +13,15 @@ pub fn maybe_run() {
         .map(PathBuf::from)
         .ok_or("Missing home".to_owned())
         .and_then(|home| {
-            let keeper = std::env::args().nth(3).and_then(|v| v.parse::<i32>().ok()).filter(|v| *v > 1);
-            crate::router::run(&home, keeper)
+            let keeper = std::env::args()
+                .nth(3)
+                .and_then(|v| v.parse::<i32>().ok())
+                .filter(|v| *v > 1);
+            let keeper_status = std::env::args_os()
+                .nth(4)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute());
+            crate::router::run(&home, keeper, keeper_status.as_deref())
         });
     std::process::exit(if result.is_ok() { 0 } else { 2 });
 }
@@ -100,6 +107,14 @@ pub fn ensure_before_launch(home: &Path, executable: &Path) -> Result<(), String
 /// Keep the same-user router ready before a future ordinary app launch. An
 /// existing official endpoint is always left alone, including startup races.
 pub fn maintain(home: &Path, executable: &Path) -> Result<(), String> {
+    maintain_with_status(home, executable, None)
+}
+
+pub fn maintain_with_status(
+    home: &Path,
+    executable: &Path,
+    keeper_status: Option<&Path>,
+) -> Result<(), String> {
     let path = home.join("ipc/ipc.sock");
     // Avoid waking a healthy ClawKit router with a throwaway probe connection.
     if router_marker_alive(home, &path) {
@@ -134,7 +149,11 @@ pub fn maintain(home: &Path, executable: &Path) -> Result<(), String> {
     command
         .arg("--clawkit-ipc-router")
         .arg(home)
-        .arg(std::process::id().to_string())
+        .arg(std::process::id().to_string());
+    if let Some(status) = keeper_status.filter(|p| p.is_absolute()) {
+        command.arg(status);
+    }
+    command
         .env_remove("CODEX_CLI_PATH")
         .env_remove("CLAWKIT_CODEX_ENGINE")
         .stdin(std::process::Stdio::null())

@@ -85,6 +85,15 @@ pub fn maintain_background_router(home: &Path, executable: &Path) -> Result<(), 
     router_launch::maintain(home, executable)
 }
 
+#[cfg(unix)]
+pub fn maintain_background_router_with_status(
+    home: &Path,
+    executable: &Path,
+    keeper_status: &Path,
+) -> Result<(), String> {
+    router_launch::maintain_with_status(home, executable, Some(keeper_status))
+}
+
 pub fn maybe_run_router() {
     #[cfg(target_os="macos")]
     renderer::maybe_run();

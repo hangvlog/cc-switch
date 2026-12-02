@@ -318,8 +318,13 @@ fn daemon() -> Result<(), String> {
                 persist(true)?;
                 let home = codex_home();
                 let exe = router_exe.clone();
+                let status_path = storage().join("service-status.json");
                 let _ = tokio::task::spawn_blocking(move || {
-                    clawkit_desktop_bridge::maintain_background_router(&home, &exe)
+                    clawkit_desktop_bridge::maintain_background_router_with_status(
+                        &home,
+                        &exe,
+                        &status_path,
+                    )
                 })
                 .await;
                 let _ = account.ensure_session().await;
@@ -335,8 +340,13 @@ fn daemon() -> Result<(), String> {
                 _ = maintain_tick.tick() => {
                     let home = codex_home();
                     let exe = router_exe.clone();
+                    let status_path = storage().join("service-status.json");
                     let _ = tokio::task::spawn_blocking(move || {
-                        clawkit_desktop_bridge::maintain_background_router(&home, &exe)
+                        clawkit_desktop_bridge::maintain_background_router_with_status(
+                            &home,
+                            &exe,
+                            &status_path,
+                        )
                     })
                     .await;
                     if !state.is_running() {
