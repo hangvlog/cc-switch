@@ -99,9 +99,54 @@ impl Listener {pub fn incoming(mut self)->impl Iterator<Item=io::Result<Stream>>
         }
     })
 }}
-pub fn bind(home:&Path)->Result<(Listener,File,PathBuf),String>{let path=socket_path(home);let first=create(&path,true).map_err(|e|e.to_string())?;let guard=first.try_clone().map_err(|e|e.to_string())?;Ok((Listener{path:path.clone(),first:Some(first)},guard,path))}
-pub fn fallback(command:&mut Command)->i32{command.status().ok().and_then(|s|s.code()).unwrap_or(2)}
-pub fn cleanup(_path:&Path){}
+pub type CleanupToken = PathBuf;
+#[derive(Debug)]
+pub enum BindError {
+    Busy(String),
+    Fatal(String),
+}
+pub fn bind(home: &Path) -> Result<(Listener, File, CleanupToken), BindError> {
+    let path = socket_path(home);
+    let first = create(&path, true).map_err(|e| {
+        if matches!(e.raw_os_error(), Some(5 | 231)) {
+            BindError::Busy(e.to_string())
+        } else {
+            BindError::Fatal(e.to_string())
+        }
+    })?;
+    let guard = first.try_clone().map_err(|e| BindError::Fatal(e.to_string()))?;
+    Ok((Listener { path: path.clone(), first: Some(first) }, guard, path))
+}
+pub fn bind_blocking(
+    home: &Path,
+    shutdown: &std::sync::atomic::AtomicBool,
+) -> Result<Option<(Listener, File, CleanupToken)>, String> {
+    let mut attempt: u32 = 0;
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
+        match bind(home) {
+            Ok(bound) => return Ok(Some(bound)),
+            Err(BindError::Busy(_)) => {
+                attempt = attempt.saturating_add(1);
+                let delay = if attempt <= 20 {
+                    Duration::from_millis(250)
+                } else if attempt <= 80 {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(5)
+                };
+                std::thread::sleep(delay);
+            }
+            Err(BindError::Fatal(err)) => return Err(err),
+        }
+    }
+}
+pub fn fallback(command: &mut Command) -> i32 {
+    command.status().ok().and_then(|s| s.code()).unwrap_or(2)
+}
+pub fn cleanup(_token: &CleanupToken) {}
 
 #[cfg(test)] mod tests {
     use super::*;

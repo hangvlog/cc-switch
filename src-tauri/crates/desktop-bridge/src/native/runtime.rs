@@ -1,6 +1,6 @@
 //! Same-engine stdio adapter with bounded replay and atomic human-response routing.
 use super::transport::{read_line, LOCAL_LIMIT, RESPONSE_LIMIT};
-use super::endpoint::{bind, Stream, fallback};
+use super::endpoint::{bind, bind_blocking, fallback, BindError, CleanupToken, Listener, Stream};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -21,7 +21,7 @@ type EngineInput = ChildStdin;
 #[cfg(unix)]
 type EngineInput = std::fs::File;
 type Input = Arc<Mutex<Option<EngineInput>>>;
-type DesktopOutput = Arc<Mutex<std::io::Stdout>>;
+type DesktopOutput = Arc<Mutex<Box<dyn Write + Send>>>;
 type EventState = Arc<Mutex<super::events::Events>>;
 
 #[cfg(unix)]
@@ -91,28 +91,16 @@ pub fn maybe_run_adapter() {
     }
 }
 
-fn is_main(args: &[&str]) -> bool {
+pub(super) fn is_main(args: &[&str]) -> bool {
     let Some(index) = args.iter().position(|a| *a == "app-server") else {
         return false;
     };
     args.iter().any(|a| *a == "features.code_mode_host=true")
-        && !args
-            .iter()
-            .any(|a| a.starts_with("--listen") || *a == "--stdio")
+        && !args.iter().any(|a| a.starts_with("--listen") || *a == "--stdio")
         && !args[index + 1..].iter().any(|a| {
-            [
-                "daemon",
-                "proxy",
-                "generate-ts",
-                "generate-json-schema",
-                "--help",
-                "-h",
-            ]
-            .contains(a)
+            ["daemon", "proxy", "generate-ts", "generate-json-schema", "--help", "-h"].contains(a)
         })
-        && !args
-            .iter()
-            .any(|a| a.contains("codex_latex") || a.starts_with("permissions."))
+        && !args.iter().any(|a| a.contains("codex_latex") || a.starts_with("permissions."))
 }
 
 fn send(input: &Input, bytes: &[u8]) -> Result<(), String> {
@@ -141,32 +129,64 @@ fn run(mut command: Command, home: &Path) -> Result<i32, String> {
     Ok(engine.wait().map_err(|e| e.to_string())?.code().unwrap_or(1))
 }
 
-fn run_relay(input: EngineInput, output: impl std::io::Read + Send + 'static, home: &Path) -> Result<(), String> {
-    let (listener, _lock, socket) = match bind(home) {
-        Ok(bound) => bound,
-        Err(_) => {
+struct CleanupState {
+    shutting_down: bool,
+    token: Option<CleanupToken>,
+}
+
+fn run_relay(
+    input: EngineInput,
+    output: impl std::io::Read + Send + 'static,
+    home: &Path,
+) -> Result<(), String> {
+    run_relay_with_io(std::io::stdin(), std::io::stdout(), input, output, home)
+}
+
+pub(super) fn run_relay_with_io<R, W>(
+    mut desktop_input: R,
+    mut desktop_writer: W,
+    input: EngineInput,
+    output: impl std::io::Read + Send + 'static,
+    home: &Path,
+) -> Result<(), String>
+where
+    R: std::io::Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    let initial: Option<(Listener, std::fs::File, CleanupToken)> = match bind(home) {
+        Ok(bound) => Some(bound),
+        Err(BindError::Busy(_)) => {
+            eprintln!("ClawKit native endpoint busy; waiting for previous engine to release lock");
+            None
+        }
+        Err(BindError::Fatal(_)) => {
             // Even when optional remote access is unavailable, preserve both byte streams.
             eprintln!("ClawKit native endpoint unavailable; original engine continues without remote access");
             std::thread::spawn(move || {
-                let _ = std::io::copy(&mut std::io::stdin(), &mut { input });
+                let _ = std::io::copy(&mut desktop_input, &mut { input });
             });
-            std::io::copy(&mut { output }, &mut std::io::stdout()).map_err(|e| e.to_string())?;
+            std::io::copy(&mut { output }, &mut desktop_writer).map_err(|e| e.to_string())?;
             return Ok(());
         }
     };
     let input = Arc::new(Mutex::new(Some(input)));
     let ready = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let cleanup_state = Arc::new(Mutex::new(CleanupState {
+        shutting_down: false,
+        token: None,
+    }));
     let init_id = Arc::new(Mutex::new(None::<Value>));
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
     let prefix = format!("clawkit-native-{}-", uuid::Uuid::new_v4());
     let events = Arc::new(Mutex::new(super::events::Events::open(home)));
-    let desktop_output = Arc::new(Mutex::new(std::io::stdout()));
+    let desktop_output: DesktopOutput = Arc::new(Mutex::new(Box::new(desktop_writer)));
     let (completed, completion) = mpsc::sync_channel(1);
     {
         let (input, ready, init_id) = (input.clone(), ready.clone(), init_id.clone());
         let events = events.clone();
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(std::io::stdin());
+            let mut reader = BufReader::new(desktop_input);
             while let Ok(Some(line)) = read_line(&mut reader, 64 * 1024 * 1024) {
                 let message = serde_json::from_slice::<Value>(&line).ok();
                 if let Some(value) = &message {
@@ -236,10 +256,40 @@ fn run_relay(input: EngineInput, output: impl std::io::Read + Send + 'static, ho
     }
     {
         let (input, ready, pending) = (input.clone(), ready.clone(), pending.clone());
-        let events = events.clone();
+        let (events, shutdown, cleanup_state) =
+            (events.clone(), shutdown.clone(), cleanup_state.clone());
+        let home = home.to_path_buf();
         std::thread::spawn(move || {
+            let bound = match initial {
+                Some(bound) => bound,
+                None => match bind_blocking(&home, &shutdown) {
+                    Ok(Some(bound)) => bound,
+                    Ok(None) => return,
+                    Err(err) => {
+                        eprintln!("ClawKit native endpoint deferred bind failed ({err}); original engine continues without remote access");
+                        return;
+                    }
+                },
+            };
+            let (listener, _lock, token) = bound;
+            let keep = {
+                let mut guard = cleanup_state.lock().unwrap();
+                if guard.shutting_down {
+                    false
+                } else {
+                    guard.token = Some(token.clone());
+                    true
+                }
+            };
+            if !keep {
+                super::endpoint::cleanup(&token);
+                return;
+            }
             let count = Arc::new(AtomicUsize::new(0));
             for stream in listener.incoming().flatten() {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 if count.fetch_add(1, Ordering::SeqCst) >= 8 {
                     count.fetch_sub(1, Ordering::SeqCst);
                     continue;
@@ -261,7 +311,15 @@ fn run_relay(input: EngineInput, output: impl std::io::Read + Send + 'static, ho
         });
     }
     let _ = completion.recv();
-    super::endpoint::cleanup(&socket);
+    shutdown.store(true, Ordering::Release);
+    let token = {
+        let mut guard = cleanup_state.lock().unwrap();
+        guard.shutting_down = true;
+        guard.token.take()
+    };
+    if let Some(token) = token {
+        super::endpoint::cleanup(&token);
+    }
     Ok(())
 }
 
@@ -334,48 +392,5 @@ fn serve(
     if bytes.len() >= RESPONSE_LIMIT {
         bytes = br#"{"error":{"code":-32004}}"#.to_vec();
     }
-    stream
-        .write_all(&bytes)
-        .and_then(|_| stream.write_all(b"\n"))
-        .map_err(|e| e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn only_default_primary_desktop_server_is_adapted() {
-        assert!(is_main(&[
-            "-c",
-            "features.code_mode_host=true",
-            "app-server",
-            "-c",
-            "plugins.example.enabled=true"
-        ]));
-        for args in [
-            vec!["--version"],
-            vec!["app-server"],
-            vec![
-                "-c",
-                "features.code_mode_host=true",
-                "app-server",
-                "generate-json-schema",
-            ],
-            vec![
-                "-c",
-                "features.code_mode_host=true",
-                "app-server",
-                "--listen=unix://",
-            ],
-            vec![
-                "-c",
-                "features.code_mode_host=true",
-                "-c",
-                "permissions.latex={}",
-                "app-server",
-            ],
-        ] {
-            assert!(!is_main(&args));
-        }
-    }
+    stream.write_all(&bytes).and_then(|_| stream.write_all(b"\n")).map_err(|e| e.to_string())
 }

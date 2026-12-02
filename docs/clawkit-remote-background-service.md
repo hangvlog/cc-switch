@@ -49,3 +49,7 @@ Rollback: disable the service, restore 3.19.55, then enable its in-process remot
 ## 3.20.15 后台写入与空闲唤醒优化
 
 macOS 远控守护不再每秒通过临时文件 + `fsync` 覆写 `service-status.json`：状态文件仅在启动、阶段/状态变更和退出时以无 `fsync` 原子重命名落盘；存活检查通过 `service.lock` 的非阻塞 `flock` 与 PID 核验完成，并通过 `kqueue EVFILT_VNODE` 监听配置目录替代 1 秒轮询。后台路由巡检降频至 30 秒，且对活跃的自有 `clawkit-router.json`（同 inode 且进程存活）直接放行，不再发起探测性 socket 连接。远控待发队列为空时由原子标记和 `Notify` 驱动休眠，取消每 3 秒 SQLite 轮询。`clawkit-ipc --clawkit-ipc-router` 用 `poll(2)` + 非阻塞唤醒管道替换 100 ms 休眠循环，在存在连接且无待决请求时无限期阻塞等待事件。
+
+## 3.20.16 升级保留 IPC 与重开引擎抢锁恢复
+
+macOS 远控 LaunchAgent plist 新增 `<key>AbandonProcessGroup</key><true/>`，且 `clawkit-ipc --clawkit-ipc-router` 启动时调用 `setsid()` 独立会话与进程组，避免升级或重载服务执行 `launchctl bootout` 时连带终止正在服务 Codex 的 IPC 路由。`clawkit-engine-relay` 遇到 `engine.lock` 被上一实例短时占用（`EWOULDBLOCK`）时不再永久退化为无远控转发：主循环立即透明转发 stdio 并追踪 `initialize`/事件流，同时在后台线程通过阻塞 `flock(LOCK_EX)` 零唤醒等待前序引擎退出后自动接管 `engine.sock`，退出清理前校验 inode 避免误删新实例 socket。

@@ -36,6 +36,18 @@ fn router_marker_alive(home: &Path, path: &Path) -> bool {
         })
 }
 
+pub(crate) fn detach_session(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 pub fn ensure_before_launch(home: &Path, executable: &Path) -> Result<(), String> {
     let path = home.join("ipc/ipc.sock");
     if path.exists() {
@@ -57,16 +69,17 @@ pub fn ensure_before_launch(home: &Path, executable: &Path) -> Result<(), String
         .map_err(|e| e.to_string())?;
     }
     use std::process::Stdio;
-    let mut child = crate::ipc_command(executable)
+    let mut command = crate::ipc_command(executable);
+    command
         .arg("--clawkit-ipc-router")
         .arg(home)
         .env_remove("CODEX_CLI_PATH")
         .env_remove("CLAWKIT_CODEX_ENGINE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::null());
+    detach_session(&mut command);
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
     for _ in 0..30 {
         if UnixStream::connect(&path).is_ok() {
             std::thread::spawn(move || {
@@ -117,10 +130,18 @@ pub fn maintain(home: &Path, executable: &Path) -> Result<(), String> {
         std::fs::rename(&path,path.with_file_name(format!("ipc.sock.before-clawkit-{}",uuid::Uuid::new_v4())))
             .map_err(|e|e.to_string())?;
     }
-    let mut child = crate::ipc_command(executable)
-        .arg("--clawkit-ipc-router").arg(home).arg(std::process::id().to_string())
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null()).spawn().map_err(|e|e.to_string())?;
+    let mut command = crate::ipc_command(executable);
+    command
+        .arg("--clawkit-ipc-router")
+        .arg(home)
+        .arg(std::process::id().to_string())
+        .env_remove("CODEX_CLI_PATH")
+        .env_remove("CLAWKIT_CODEX_ENGINE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    detach_session(&mut command);
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
     std::thread::spawn(move || { let _ = child.wait(); });
     Ok(())
 }

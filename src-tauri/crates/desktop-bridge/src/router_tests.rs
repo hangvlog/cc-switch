@@ -142,3 +142,20 @@ fn wake_pipe_unblocks_poll_wait_immediately() {
     rx.drain();
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn detach_session_places_child_in_own_session_and_process_group() {
+    let mut cmd = std::process::Command::new("/bin/sleep");
+    cmd.arg("5");
+    crate::router_launch::detach_session(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let pid = child.id() as libc::pid_t;
+    let my_pgid = unsafe { libc::getpgid(0) };
+    let child_pgid = unsafe { libc::getpgid(pid) };
+    let child_sid = unsafe { libc::getsid(pid) };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(child_pgid, pid);
+    assert_eq!(child_sid, pid);
+    assert_ne!(child_pgid, my_pgid);
+}

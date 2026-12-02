@@ -104,7 +104,7 @@ fn plist(exe: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict>
 <key>Label</key><string>{}</string><key>ProgramArguments</key><array><string>{}</string><string>--clawkit-remote-service</string><string>{}</string></array>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Background</string><key>EnvironmentVariables</key><dict>{}</dict></dict></plist>"#,
+<key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Background</string><key>AbandonProcessGroup</key><true/><key>EnvironmentVariables</key><dict>{}</dict></dict></plist>"#,
         xml(&label()),
         xml(&exe.to_string_lossy()),
         xml(&storage().to_string_lossy()),
@@ -402,6 +402,7 @@ mod tests {
         assert!(!text.contains("Bearer"));
         assert!(!text.contains("clawkit-account.json"));
         assert!(text.contains("<key>SuccessfulExit</key><false/>"));
+        assert!(text.contains("<key>AbandonProcessGroup</key><true/>"));
     }
 
     #[test]
