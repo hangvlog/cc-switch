@@ -227,10 +227,10 @@ impl Bridge {
             return Err("远程连接已关闭".into());
         }
         match method {
-            "initialize" => { let event_ready=native::event_ready(&self.home); let owner_ready=version::can_send(&self.home); Ok(json!({"userAgent":"clawkit-desktop-owner/1", "clawkit":{
+            "initialize" => { let caps=native::capabilities(&self.home); let owner_ready=caps.event_ready||version::can_send(&self.home); Ok(json!({"userAgent":"clawkit-desktop-owner/1", "clawkit":{
                 "mode":"desktop-owner","protocolVersion":1,"history":"snapshot","pollIntervalMs":8000,
-                "notifications":true,"readState":cfg!(any(unix,windows)),"conditionalRead":true,"threadStatuses":true,"userMessageSearch":true,"historyPaging":true,"passiveRead":true,"newThread":native::ready(&self.home),"threadFork":native::fork_ready(&self.home),"newThreadVia":"native-engine","eventStream":event_ready,"ownerStream":!event_ready&&owner_ready,
-                "taskFileRead":true,"imageRead":true,"imagePreview":true,"fileAttachments":true,"imageAttachments":true,"modelSelection":true,"clarifications":true,"messageQueue":true,"messageSteering":true,"interrupt":event_ready||owner_ready,"approvals":event_ready||owner_ready,
+                "notifications":true,"readState":cfg!(any(unix,windows)),"conditionalRead":true,"threadStatuses":true,"userMessageSearch":true,"historyPaging":true,"passiveRead":true,"newThread":caps.ready,"threadFork":caps.fork_ready,"newThreadVia":"native-engine","eventStream":caps.event_ready,"ownerStream":!caps.event_ready&&owner_ready,
+                "taskFileRead":true,"imageRead":true,"imagePreview":true,"fileAttachments":true,"imageAttachments":true,"modelSelection":true,"clarifications":true,"messageQueue":true,"messageSteering":true,"interrupt":caps.event_ready||owner_ready,"approvals":caps.event_ready||owner_ready,
                 "claudeDesktop":self.claude.capability()}})) },
             "desktop/events/read" => {
                 let mut batch=native::read_events(&self.home,params.clone())?;

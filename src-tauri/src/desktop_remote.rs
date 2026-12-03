@@ -204,6 +204,33 @@ fn state_flag(bridge: &Arc<Mutex<Bridge>>) -> Arc<std::sync::atomic::AtomicBool>
     bridge.lock().expect("new bridge mutex").enable_flag()
 }
 
+async fn connect_relay_socket(
+    url: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    (),
+> {
+    let parsed = url::Url::parse(url).map_err(|_| ())?;
+    if parsed.scheme() != "wss" {
+        return Err(());
+    }
+    let config = WebSocketConfig::default()
+        .read_buffer_size(8 * 1024)
+        .write_buffer_size(8 * 1024)
+        .max_message_size(Some(2 * 1024 * 1024))
+        .max_frame_size(Some(2 * 1024 * 1024));
+    let (socket, _) = tokio::time::timeout(
+        Duration::from_secs(12),
+        tokio_tungstenite::connect_async_with_config(url, Some(config), false),
+    )
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())?;
+    Ok(socket)
+}
+
 async fn relay(
     app: Option<&AppHandle>,
     state: &DesktopRemoteState,
@@ -213,23 +240,8 @@ async fn relay(
     expected_scope: &str,
     queue_notify: Arc<tokio::sync::Notify>,
 ) -> Result<(), ()> {
-    let parsed = url::Url::parse(url).map_err(|_| ())?;
-    let connected_token = account.active_credentials().map_err(|_| ())?.0;
-    if parsed.scheme() != "wss" {
-        return Err(());
-    }
-    let config = WebSocketConfig::default()
-        .read_buffer_size(8 * 1024)
-        .write_buffer_size(8 * 1024)
-        .max_message_size(Some(2 * 1024 * 1024))
-        .max_frame_size(Some(2 * 1024 * 1024));
-    let (mut socket, _) = tokio::time::timeout(
-        Duration::from_secs(12),
-        tokio_tungstenite::connect_async_with_config(url, Some(config), false),
-    )
-    .await
-    .map_err(|_| ())?
-    .map_err(|_| ())?;
+    let mut connected_token = account.active_credentials().map_err(|_| ())?.0;
+    let mut socket = connect_relay_socket(url).await?;
     phase(app, state, "waiting");
     let (responses, mut outbound) = tokio::sync::mpsc::channel::<Value>(64);
     let catalog_reader = bridge.lock().map_err(|_| ())?.catalog_reader();
@@ -238,6 +250,8 @@ async fn relay(
     let catalog_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let status_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let (owner_streams, claude_events) = { let bridge = bridge.lock().expect("bridge"); (bridge.owner_streams(), bridge.claude_events()) };
+    let capability_tracker = Arc::new(Mutex::new(events::CapabilityTracker::default()));
+    let rehandshake = Arc::new(tokio::sync::Notify::new());
     // The relay only forwards to online mobile peers. Start each subscription
     // with a fresh cursor so reconnecting phones get the normal reset snapshot.
     struct EventPump(tauri::async_runtime::JoinHandle<()>);
@@ -250,6 +264,35 @@ async fn relay(
             state_flag(&bridge).store(false, std::sync::atomic::Ordering::SeqCst); return Ok(());
         }
         tokio::select! {
+            _ = rehandshake.notified() => {
+                if event_pump.is_none() {
+                    continue;
+                }
+                // Make-before-break replacement: server atomically updates desktop's
+                // connected_at session marker and pushes relay.peer(online=true, session=NEW)
+                // so already-connected mobile clients re-run initialize without offline flicker.
+                let replacement = match account.create_owner_socket_ticket().await {
+                    Ok(ticket) => match ticket["websocketUrl"].as_str() {
+                        Some(next_url) => connect_relay_socket(next_url).await.ok(),
+                        None => None,
+                    },
+                    Err(_) => None,
+                };
+                if let Some(new_socket) = replacement {
+                    event_pump = None;
+                    if let Ok(mut guard) = capability_tracker.lock() {
+                        guard.reset_session();
+                    }
+                    if let Ok((token, _)) = account.active_credentials() {
+                        connected_token = token;
+                    }
+                    drop(std::mem::replace(&mut socket, new_socket));
+                    last_received = std::time::Instant::now();
+                    crate::desktop_remote_log::report("capabilities-rehandshake");
+                } else {
+                    return Ok(());
+                }
+            }
             response = outbound.recv() => {
                 if let Some(response) = response {
                     for frame in events::frames(response) { socket.send(Message::Text(frame.into())).await.map_err(|_| ())?; }
@@ -273,9 +316,13 @@ async fn relay(
                                 event_pump = Some(EventPump(tauri::async_runtime::spawn(events::pump(
                                     owner_streams.clone(), claude_events.clone(), codex_home(),
                                     storage().join("accounts").join(expected_scope), responses.clone(),
+                                    capability_tracker.clone(), rehandshake.clone(),
                                 ))));
                             } else if !online {
                                 event_pump = None;
+                                if let Ok(mut guard) = capability_tracker.lock() {
+                                    guard.reset_session();
+                                }
                             }
                             phase(app,state,if online {"connected"} else {"waiting"});
                         }
@@ -300,9 +347,23 @@ async fn relay(
                             continue;
                         }
                         let is_queue_add = request["method"] == "desktop/queue/add";
+                        let is_initialize = request["method"] == "initialize";
+                        let init_gen = if is_initialize {
+                            capability_tracker.lock().ok().map(|guard| guard.generation())
+                        } else {
+                            None
+                        };
+                        let tracker_for_init = capability_tracker.clone();
                         let notify = queue_notify.clone();
                         tauri::async_runtime::spawn_blocking(move || {
                             if let Some(response) = bridge.lock().ok().and_then(|bridge|bridge.handle(request)) {
+                                if let Some(gen) = init_gen {
+                                    if let Some(caps) = events::capabilities_from_initialize(&response) {
+                                        if let Ok(mut guard) = tracker_for_init.lock() {
+                                            guard.record_announced(gen, caps, std::time::Instant::now());
+                                        }
+                                    }
+                                }
                                 if is_queue_add {
                                     notify.notify_one();
                                 }

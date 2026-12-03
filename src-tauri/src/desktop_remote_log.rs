@@ -13,6 +13,7 @@ pub fn report(phase: &str) {
         "login-required" => "desktop_remote_login_required",
         "native-launch-requested" => "desktop_native_launch_requested",
         "native-launch-unavailable" => "desktop_native_launch_unavailable",
+        "capabilities-rehandshake" => "desktop_remote_capabilities_rehandshake",
         "disabled" => "desktop_remote_disabled",
         _ => return,
     };

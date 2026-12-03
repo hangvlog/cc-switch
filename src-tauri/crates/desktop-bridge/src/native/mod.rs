@@ -49,13 +49,30 @@ pub fn project_event_outputs(batch:&mut Value,storage:&Path)->Result<(),String> 
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub ready: bool,
+    pub event_ready: bool,
+    pub fork_ready: bool,
+}
+
+pub fn capabilities(home: &Path) -> Capabilities {
+    match request(home, "clawkit/status", json!({})) {
+        Ok(value) if value["ready"] == true => Capabilities {
+            ready: value["protocolVersion"] == 1,
+            event_ready: value["eventProtocolVersion"] == 1,
+            fork_ready: value["threadFork"] == true,
+        },
+        _ => Capabilities::default(),
+    }
+}
+
 pub fn event_ready(home: &Path) -> bool {
-    request(home, "clawkit/status", json!({})).is_ok_and(|v|v["ready"]==true && v["eventProtocolVersion"]==1)
+    capabilities(home).event_ready
 }
 
 pub fn ready(home: &Path) -> bool {
-    request(home, "clawkit/status", json!({}))
-        .is_ok_and(|value| value["ready"] == true && value["protocolVersion"] == 1)
+    capabilities(home).ready
 }
 
 pub(crate) fn request(home: &Path, method: &str, params: Value) -> Result<Value, String> {
@@ -63,7 +80,7 @@ pub(crate) fn request(home: &Path, method: &str, params: Value) -> Result<Value,
 }
 
 pub(crate) fn fork_ready(home:&Path)->bool {
-    request(home,"clawkit/status",json!({})).is_ok_and(|s|s["ready"]==true && s["threadFork"]==true)
+    capabilities(home).fork_ready
 }
 
 pub(crate) fn request_outcome(home:&Path,method:&str,params:Value)->Result<Value,transport::Failure> {
