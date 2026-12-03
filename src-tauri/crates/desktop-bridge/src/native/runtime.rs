@@ -181,13 +181,19 @@ where
     let prefix = format!("clawkit-native-{}-", uuid::Uuid::new_v4());
     let events = Arc::new(Mutex::new(super::events::Events::open(home)));
     let desktop_output: DesktopOutput = Arc::new(Mutex::new(Box::new(desktop_writer)));
+    #[cfg(target_os = "macos")]
+    let activity = Arc::new(Mutex::new(crate::macos_memory::RelayActivity::default()));
     let (completed, completion) = mpsc::sync_channel(1);
     {
         let (input, ready, init_id) = (input.clone(), ready.clone(), init_id.clone());
         let events = events.clone();
+        #[cfg(target_os = "macos")]
+        let activity = Arc::clone(&activity);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(desktop_input);
             while let Ok(Some(line)) = read_line(&mut reader, 64 * 1024 * 1024) {
+                #[cfg(target_os = "macos")]
+                crate::macos_memory::RelayActivity::record(&activity, line.len());
                 let message = serde_json::from_slice::<Value>(&line).ok();
                 if let Some(value) = &message {
                     if value["method"] == "initialize"
@@ -216,9 +222,13 @@ where
         let events = events.clone();
         let prefix = prefix.clone();
         let desktop_output = desktop_output.clone();
+        #[cfg(target_os = "macos")]
+        let activity = Arc::clone(&activity);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(output);
             while let Ok(Some(line)) = read_line(&mut reader, 64 * 1024 * 1024) {
+                #[cfg(target_os = "macos")]
+                crate::macos_memory::RelayActivity::record(&activity, line.len());
                 if let Ok(mut value) = serde_json::from_slice::<Value>(&line) {
                     events.lock().unwrap().observe(&value);
                     if value.get("method").is_none() {

@@ -1,6 +1,6 @@
 [package]
 name = "cc-switch"
-version = "3.20.18"
+version = "3.20.19"
 description = "All-in-One Assistant for Claude Code, Codex & Gemini CLI"
 authors = ["Jason Young"]
 license = "MIT"
@@ -18,6 +18,9 @@ doctest = false
 [features]
 default = []
 test-hooks = []
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 
 [build-dependencies]
 tauri-build = { version = "2.4.0", features = [] }

@@ -1,5 +1,7 @@
 //! ClawKit's deliberately small, versioned adapter to an existing Codex desktop.
 //! Native creation shares the original initialized engine; no independent engine fallback.
+#[cfg(target_os = "macos")]
+pub mod macos_memory;
 mod attachments;
 mod image_preview;
 mod image_storage;

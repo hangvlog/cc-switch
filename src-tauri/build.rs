@@ -1,4 +1,11 @@
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let source = "src/services/session_usage_codex/watch.c";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new().file(source).compile("codex_session_watch");
+        println!("cargo:rustc-link-lib=framework=CoreServices");
+    }
     tauri_build::build();
 
     // Windows: Embed Common Controls v6 manifest for test binaries

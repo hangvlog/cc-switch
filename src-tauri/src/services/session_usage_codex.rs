@@ -46,6 +46,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
 };
 
+#[cfg(target_os = "macos")]
+mod watch;
+
 const CODEX_THREAD_REQUEST_ID_PREFIX: &str = "codex_session:thread-v1";
 
 /// 累计 token 用量（跟踪 total_token_usage 字段）
@@ -1038,11 +1041,38 @@ struct CodexFileSyncResult {
 
 /// 同步 Codex 使用数据（从 JSONL 会话日志）
 pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
-    let codex_dir = get_codex_config_dir();
-    let files = collect_codex_session_files(&codex_dir);
-    let rollout_index = build_rollout_index(&files);
-    let mut pass = CodexSyncPass::load(db)?;
+    let files = collect_codex_session_files(&get_codex_config_dir());
+    let index = build_rollout_index(&files);
+    sync_selected(db, &files, &index, |_| {})
+}
 
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_background(db: &Database) -> Result<SessionSyncResult, AppError> {
+    static WATCH: OnceLock<Mutex<Option<watch::Watch>>> = OnceLock::new();
+    let root = get_codex_config_dir();
+    let mut guard = WATCH.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.as_ref().is_none_or(|w| w.root != root) {
+        *guard = watch::Watch::start(&root);
+    }
+    let Some(watch) = guard.as_mut() else { return sync_codex_usage(db) };
+    let (files, full) = watch.select();
+    let mut retry = Vec::new();
+    let result = sync_selected(db, &files, &watch.index, |p| retry.push(p.to_owned()));
+    match &result {
+        Ok(result) => {
+            for path in retry { watch.retry(&path); }
+            log::debug!("[CODEX-SYNC] background full={full} selected={} deferred={}", files.len(), result.deferred_files);
+        }
+        Err(_) => watch.invalidate(),
+    }
+    result
+}
+
+fn sync_selected(
+    db: &Database, files: &[PathBuf], rollout_index: &RolloutIndex, mut retry: impl FnMut(&Path),
+) -> Result<SessionSyncResult, AppError> {
+    if files.is_empty() { return Ok(SessionSyncResult::default()); }
+    let mut pass = CodexSyncPass::load(db)?;
     let mut result = SessionSyncResult {
         imported: 0,
         skipped: 0,
@@ -1052,8 +1082,8 @@ pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
         errors: vec![],
     };
 
-    for file_path in &files {
-        match sync_single_codex_file(db, file_path, &rollout_index, &mut pass) {
+    for file_path in files {
+        match sync_single_codex_file(db, file_path, rollout_index, &mut pass) {
             Ok(file_result) => {
                 result.imported = result.imported.saturating_add(file_result.imported);
                 result.skipped = result.skipped.saturating_add(file_result.skipped);
@@ -1061,10 +1091,12 @@ pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
                     .suspected_duplicates
                     .saturating_add(file_result.suspected_duplicates);
                 if file_result.deferred {
+                    retry(file_path);
                     result.deferred_files = result.deferred_files.saturating_add(1);
                 }
             }
             Err(e) => {
+                retry(file_path);
                 let msg = format!("Codex 会话文件解析失败 {}: {e}", file_path.display());
                 log::warn!("[CODEX-SYNC] {msg}");
                 result.errors.push(msg);
@@ -1087,30 +1119,41 @@ pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
 
 /// 收集所有 Codex 会话 JSONL 文件
 fn collect_codex_session_files(codex_dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
+    inventory(codex_dir).0
+}
 
-    // 1. 扫描 sessions/YYYY/MM/DD/*.jsonl（日期分区目录）
-    let sessions_dir = codex_dir.join("sessions");
-    if sessions_dir.is_dir() {
-        collect_jsonl_recursive(&sessions_dir, &mut files, 0, 3);
-    }
-
-    // 2. 扫描 archived_sessions/*.jsonl（扁平归档目录）
-    let archived_dir = codex_dir.join("archived_sessions");
-    if archived_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&archived_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if codex_rollout_file::is_rollout_file(&path) {
-                    files.push(path);
-                }
+// FSEvents does not follow symlinks. Unreadable directories may contain
+// files for which no subsequent event will arrive after access is restored.
+fn inventory(root: &Path) -> (Vec<PathBuf>, bool) {
+    fn visit(dir: &Path, depth: u8, files: &mut Vec<PathBuf>, covered: &mut bool) {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound { *covered = false; }
+                return;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { *covered = false; continue };
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { *covered = false; continue };
+            if kind.is_symlink() { *covered = false; }
+            if depth > 0 && (kind.is_dir() || (kind.is_symlink() && path.is_dir())) {
+                visit(&path, depth - 1, files, covered);
+            } else if codex_rollout_file::is_rollout_file(&path) {
+                files.push(path);
             }
         }
     }
-
+    let mut files = Vec::new();
+    let mut covered = true;
+    for (name, depth) in [("sessions", 3), ("archived_sessions", 0)] {
+        let dir = root.join(name);
+        if dir.is_symlink() { covered = false; }
+        visit(&dir, depth, &mut files, &mut covered);
+    }
     files.sort();
-    // 压缩 / 解压的瞬间两种形态并存时只读普通形态，避免同一线程出现两个候选
-    codex_rollout_file::dedupe_siblings(files)
+    (codex_rollout_file::dedupe_siblings(files), covered)
 }
 
 fn build_rollout_index(files: &[PathBuf]) -> RolloutIndex {
@@ -1131,23 +1174,6 @@ fn build_rollout_index(files: &[PathBuf]) -> RolloutIndex {
         paths.dedup();
     }
     index
-}
-
-/// 递归扫描目录下的 .jsonl 文件（限制最大深度）
-fn collect_jsonl_recursive(dir: &Path, files: &mut Vec<PathBuf>, depth: u32, max_depth: u32) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() && depth < max_depth {
-            collect_jsonl_recursive(&path, files, depth + 1, max_depth);
-        } else if codex_rollout_file::is_rollout_file(&path) {
-            files.push(path);
-        }
-    }
 }
 
 /// 为翻页续写页解析其上一分段的截止累计高水位基线。
@@ -2554,6 +2580,11 @@ mod tests {
     use crate::services::session_usage::get_sync_state;
     use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_LEGACY;
     use tempfile::tempdir;
+
+    #[cfg(target_os = "macos")]
+    mod background_tests {
+        include!("session_usage_codex/watch_test.rs");
+    }
 
     const PARENT_ID: &str = "00000000-0000-4000-8000-000000000001";
     const CHILD_A_ID: &str = "00000000-0000-4000-8000-000000000002";

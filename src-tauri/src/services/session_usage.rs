@@ -58,7 +58,7 @@ pub fn session_sync_mutex() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// 最近一次完整扫描（[`sync_all_unlocked`]，后台定时和手动同步都走它）完成的时间，
+/// 最近一次同步（[`sync_all_unlocked`]，后台定时和手动同步都走它）完成的时间，
 /// 毫秒时间戳；0 表示本次启动后还没扫过。只在内存里：启动时会立刻扫一轮。
 static LAST_SYNC_COMPLETED_AT_MS: AtomicI64 = AtomicI64::new(0);
 
@@ -67,7 +67,7 @@ pub(crate) fn record_sync_completed(at_ms: i64) {
     LAST_SYNC_COMPLETED_AT_MS.fetch_max(at_ms, Ordering::Relaxed);
 }
 
-/// 最近一次完整扫描完成的时间（毫秒时间戳）；本次启动后还没扫过时为 `None`。
+/// 最近一次同步完成的时间（毫秒时间戳）；本次启动后还没扫过时为 `None`。
 pub fn last_sync_completed_at() -> Option<i64> {
     let value = LAST_SYNC_COMPLETED_AT_MS.load(Ordering::Relaxed);
     (value > 0).then_some(value)
@@ -138,12 +138,29 @@ fn merge_sync_step(
 /// 调用方必须持有 [`session_sync_mutex`]。此函数是同步内核，供后台任务、
 /// 手动同步和 Codex 重建共享，避免 tokio Mutex 重入。
 pub fn sync_all_unlocked(db: &Database) -> SessionSyncResult {
+    sync_providers(db, crate::services::session_usage_codex::sync_codex_usage)
+}
+
+pub(crate) fn sync_in_background(db: &Database) -> SessionSyncResult {
+    #[cfg(target_os = "macos")]
+    {
+        let result = sync_providers(db, crate::services::session_usage_codex::sync_background);
+        if crate::lightweight::is_lightweight_mode() && result.files_scanned >= 128 {
+            clawkit_desktop_bridge::macos_memory::release_unused_pages();
+        }
+        result
+    }
+    #[cfg(not(target_os = "macos"))]
+    sync_all_unlocked(db)
+}
+
+fn sync_providers(db: &Database, codex: fn(&Database) -> Result<SessionSyncResult, AppError>) -> SessionSyncResult {
     let mut result = SessionSyncResult::default();
     merge_sync_step(&mut result, "Claude", sync_claude_session_logs(db));
     merge_sync_step(
         &mut result,
         "Codex",
-        crate::services::session_usage_codex::sync_codex_usage(db),
+        codex(db),
     );
     merge_sync_step(
         &mut result,

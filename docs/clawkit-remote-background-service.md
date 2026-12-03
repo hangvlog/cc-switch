@@ -53,3 +53,9 @@ macOS 远控守护不再每秒通过临时文件 + `fsync` 覆写 `service-statu
 ## 3.20.16 升级保留 IPC 与重开引擎抢锁恢复
 
 macOS 远控 LaunchAgent plist 新增 `<key>AbandonProcessGroup</key><true/>`，且 `clawkit-ipc --clawkit-ipc-router` 启动时调用 `setsid()` 独立会话与进程组，避免升级或重载服务执行 `launchctl bootout` 时连带终止正在服务 Codex 的 IPC 路由。`clawkit-engine-relay` 遇到 `engine.lock` 被上一实例短时占用（`EWOULDBLOCK`）时不再永久退化为无远控转发：主循环立即透明转发 stdio 并追踪 `initialize`/事件流，同时在后台线程通过阻塞 `flock(LOCK_EX)` 零唤醒等待前序引擎退出后自动接管 `engine.sock`，退出清理前校验 inode 避免误删新实例 socket。
+
+## 3.20.19 macOS 后台内存与用量同步
+
+引擎桥累计转发 2 MiB 后，在消息间隔达到 2 秒时向系统归还空闲堆页；两次回收至少间隔 60 秒。无待回收批次时没有定时器。此操作不修改事件留存、回放游标或连接。轻量托盘在后台同步处理至少 128 个文件后也归还空闲堆页。
+
+后台 Codex 用量同步通过 macOS FSEvents 收集会话目录的变化，定时处理修改过的文件和上次延后的文件。首次扫描、每小时核对、目录结构变化和系统丢失事件时重扫全目录。手动同步与重建沿用完整扫描；无法监听时回到原有扫描。普通与压缩文件共存时优先普通文件，父会话查找覆盖完整目录索引。

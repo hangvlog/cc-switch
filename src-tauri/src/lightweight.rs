@@ -33,11 +33,7 @@ pub fn enter_lightweight_mode(app: &tauri::AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn(async {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         if is_lightweight_mode() {
-            extern "C" {
-                fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-            }
-            // Darwin accepts NULL for all malloc zones and zero for all releasable pages.
-            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+            clawkit_desktop_bridge::macos_memory::release_unused_pages();
         }
     });
     log::info!("进入轻量模式");
