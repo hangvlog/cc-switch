@@ -98,7 +98,7 @@ session (3.19.83):
 - The process's registry record (`~/.claude/sessions/<pid>.json`) names its
   cross-session inbox, `messagingSocketPath`; `<pid>.<sha256>.key` holds the
   `peerToken`. The bridge connects, sends `{"type":"auth","token":…}` and
-  `{"type":"user","from":"ClawKit 手机","uuid":<requestId>,"message":{"role":"user","content":…}}`.
+  `{"type":"user","from":"ClawKit 手机","uuid":<requestId>,"msg_id":<requestId>,"message":{"role":"user","content":…}}`.
 - Idle: the process starts a turn with a `user` record (`isMeta`,
   `origin: {kind:"peer", from}`) whose content is wrapped in the CLI's peer
   notice; the model treats it as a teammate's request within the session's own
@@ -165,3 +165,7 @@ Claude 可以在写入工具结果后继续保留等待中的手机审批 hook�
 由于 3P 模式 Claude Desktop 尚无免切页的本地新建 IPC，首次导入仍通过官方 `claude://resume` 链接把会话注册进原生侧栏，并在同一页面直接完成 Bypass permissions 切换（消除此前的二次深链调用）。在触发导入前，ClawKit 通过 macOS 辅助功能快照当前前台应用、Claude 活跃窗口、主窗口原会话 URL 以及输入框焦点、未发送草稿和光标位置；在 Bypass 模式持久化后、投递首条消息前，立即自动返回原会话（优先点击 Claude 原生 Back 按钮，失败回退至原会话深链）并恢复原窗口、输入焦点、草稿与光标，或切回此前的前台应用。若中途异常退出，RAII 守卫也会自动还原现场。
 
 当 Claude Desktop 达到 `CliGovernor` 并发预热上限（`cap=6`）导致会话已成功注册进原生侧栏但暂未拉起常驻写入进程时，桥接在等待 2.5 秒后自动复用该已登记的原生会话，通过官方 CLI `--resume` 完成首轮回复，避免因预热让出而报错超时。
+
+### 保持用户原文与活跃桌面会话修复（3.20.20）
+
+向已打开的 Claude Desktop 活跃会话投递手机消息时，不再把 `\n[ClawKit:<requestId>]` 拼入用户正文；请求编号改由 UDS 协议原生 `msg_id` 字段传递，Claude Code 2.1.x 会将其原样写入 `user` 与 `queued_command` 转录行的 `origin.msg_id`，历史 `[ClawKit:<uuid>]` 记录保持兼容解析。投递前会先按结构化转录字段校验该 `requestId` 是否已落盘，避免后台服务重启后的重复投递。同时修复了三处投影与状态偏差：仅过滤 Claude 真实注入的系统标签（保留用户发送的普通 HTML/XML）、使用尾部匹配剥离 peer 尾注（避免引用该英文提示的正文被截断）、桌面活跃执行中将最后一轮标记为 `inProgress`，并在多份同会话进程文件并存时优先选择有效 socket 与最新 `updatedAt`。

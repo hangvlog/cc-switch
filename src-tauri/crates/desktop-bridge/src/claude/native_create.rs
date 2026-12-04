@@ -226,7 +226,7 @@ impl Claude {
             )) {
                 return Err(reason.into());
             }
-            let text = msg.peer_text(id)?;
+            let text = msg.peer_text()?;
             // A stale socket did not receive any bytes. Leave this request retryable
             // until connected, then claim it before writing to prevent duplicates.
             let stream = inbox::connect(&live)?;

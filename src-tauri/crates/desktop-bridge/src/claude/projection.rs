@@ -10,6 +10,32 @@ const MAX_OUTPUT: usize = 4000;
 const FILE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const COMMAND_TOOLS: [&str; 2] = ["Bash", "PowerShell"];
 
+/// Known Claude Code harness/context wrapper tags; normal user HTML/XML tags
+/// (e.g. `<div>`, `<button>`) are not listed and remain visible.
+const INJECTED_TAGS: &[&str] = &[
+    "system-reminder", "system_reminder", "task-notification", "agent-notification",
+    "bash-notification", "command-name", "command-message", "command-args",
+    "local-command-stdout", "local-command-stderr", "local-command-caveat",
+    "bash-input", "bash-stdout", "bash-stderr", "bash-exit-code",
+    "agent-message", "teammate-message", "cross-session-message", "coordinator-relay",
+    "remote-review", "slack-ping", "slack-tag-message", "channel", "tick",
+    "fetched-web-content", "untrusted-widget-state", "voice-call-talk",
+    "persisted-output", "user-prompt-submit-hook", "tool_use_error",
+    "sandbox_violations", "function_results", "total_tokens",
+    "ide_opened_file", "ide_selection", "ide_diagnostics", "terminal-selection",
+    "fork-boilerplate", "ci-monitor-event", "side-sessions-event",
+    "github-webhook-activity", "available-deferred-tools", "new-diagnostics",
+    "critical_user_preferences_reminder", "mcp-resource", "mcp-resource-update",
+    "mcp-polling-update", "uploaded_files", "browser-output", "browser_instruction",
+    "cu_window_hints", "sync_sources", "widget_context_hint", "no-action-needed",
+    "comprehensive-mode-instructions", "launch-selected-element",
+    "mobile-simulator-selected-element", "preview-annotation-context",
+    "github_issue", "slack_context", "connected_office_files", "pr-created",
+    "untrusted-comment", "untrusted-document", "cowritten-artifact-html",
+    "artifact-file-content", "artifact-content-authored-by-others",
+    "artifact-origin-notes", "artifact-stored-declaration", "artifact-type-instructions",
+];
+
 pub fn clip(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.into();
@@ -70,16 +96,16 @@ pub fn active_chain(records: &[Value]) -> Vec<&Value> {
     records.iter().filter(|r| r["uuid"].as_str().is_some_and(|id| chain.contains(id))).collect()
 }
 
-/// A block the app wraps in tags (`<system-reminder>…`, `<task-notification>…`,
-/// `<command-name>…`) is context the desktop added, not what you typed; it can
-/// carry CLAUDE.md and must not reach the phone.
+/// A block the app wraps in known harness tags (`<system-reminder>…`,
+/// `<task-notification>…`, `<command-name>…`) is context the desktop added,
+/// not what you typed; it can carry CLAUDE.md and must not reach the phone.
 fn injected(text: &str) -> bool {
     let text = text.trim();
     let Some(rest) = text.strip_prefix('<') else { return false };
-    let Some(end) = rest.find('>') else { return false };
-    let tag = &rest[..end];
-    !tag.is_empty()
-        && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    let Some(close) = rest.find('>') else { return false };
+    let header = &rest[..close];
+    let tag = header.split(|c: char| c.is_ascii_whitespace()).next().unwrap_or("");
+    INJECTED_TAGS.contains(&tag)
         && text.ends_with('>')
         && text.contains(&format!("</{tag}>"))
 }
@@ -107,7 +133,7 @@ const PEER_FOOTER: &str = "\n\nThis came from another Claude session";
 /// What you typed on the phone, delivered through the desktop session's inbox:
 /// a turn-starting `user` record (wrapped in the CLI's peer notice) or a
 /// `queued_command` attachment when it joined a running turn.
-fn peer_body(record: &Value) -> Option<&str> {
+fn peer_record(record: &Value) -> Option<(&Value, &str)> {
     let (origin, text) = match record["type"].as_str() {
         Some("user") => (&record["origin"], record["message"]["content"].as_str()?),
         Some("attachment") if record["attachment"]["type"] == "queued_command" => (&record["attachment"]["origin"], record["attachment"]["prompt"].as_str()?),
@@ -117,19 +143,28 @@ fn peer_body(record: &Value) -> Option<&str> {
         return None;
     }
     let body = match text.strip_prefix(PEER_HEADER).and_then(|rest| rest.split_once('\n')) {
-        Some((_, rest)) => rest.split(PEER_FOOTER).next().unwrap_or(rest),
+        Some((_, rest)) => rest.rsplit_once(PEER_FOOTER).map_or(rest, |(head, _)| head),
         None => text,
     };
-    Some(body.trim_end()).filter(|t| !t.is_empty())
+    let body = body.trim_end();
+    (!body.is_empty()).then_some((origin, body))
+}
+
+pub(super) fn legacy_peer_request_id(record: &Value) -> Option<&str> {
+    let (_, body) = peer_record(record)?;
+    super::message::peer_parts(body).2
 }
 
 fn phone_text(record: &Value) -> Option<String> {
-    let (text, ids, _) = super::message::peer_parts(peer_body(record)?);
+    let (_, body) = peer_record(record)?;
+    let (text, ids, _) = super::message::peer_parts(body);
     Some(if text.trim().is_empty() && !ids.is_empty() { "图片".into() } else { text.trim().into() })
 }
 
 fn peer_item(record: &Value) -> Option<Value> {
-    let (text, images, client) = super::message::peer_parts(peer_body(record)?);
+    let (origin, body) = peer_record(record)?;
+    let (text, images, legacy_client) = super::message::peer_parts(body);
+    let client = origin["msg_id"].as_str().filter(|v| super::index::is_uuid(v)).or(legacy_client);
     let mut content = Vec::new();
     if !text.trim().is_empty() { content.push(json!({"type":"text","text":clip(text.trim(), MAX_TEXT)})); }
     content.extend(images.into_iter().map(|id| json!({"type":"image","imageId":id})));
@@ -234,7 +269,7 @@ pub struct Projection {
     pub total_turns: usize,
 }
 
-pub fn project(records: &[Value], limit: usize, running_turn: Option<&str>) -> Projection {
+pub fn project(records: &[Value], limit: usize, running_turn: Option<&str>, desktop_busy: bool) -> Projection {
     let mut turns: Vec<Value> = Vec::new();
     let mut items: Vec<Value> = Vec::new();
     let mut preview = String::new();
@@ -275,8 +310,10 @@ pub fn project(records: &[Value], limit: usize, running_turn: Option<&str>) -> P
     }
     if let Some(turn) = turns.last_mut() {
         turn["items"] = Value::Array(items);
-        if let Some(running) = running_turn {
+        if running_turn.is_some() || desktop_busy {
             turn["status"] = json!("inProgress");
+        }
+        if let Some(running) = running_turn {
             turn["clawkitTurnId"] = json!(running);
         }
     }
@@ -286,106 +323,5 @@ pub fn project(records: &[Value], limit: usize, running_turn: Option<&str>) -> P
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rec(kind: &str, uuid: &str, parent: Option<&str>, content: Value) -> Value {
-        json!({"type":kind,"uuid":uuid,"parentUuid":parent,"timestamp":"2026-10-30T08:37:17.130Z",
-            "message":{"role":kind,"content":content}})
-    }
-
-    #[test]
-    fn follows_the_resumed_branch_and_folds_tool_results() {
-        let records = vec![
-            json!({"type":"api-request-blob","message":{"role":"system","content":"SECRET SYSTEM PROMPT"}}),
-            rec("user", "u1", None, json!("first question")),
-            rec("assistant", "a1", Some("u1"), json!([{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo hi"}}])),
-            rec("user", "r1", Some("a1"), json!([{"type":"tool_result","tool_use_id":"t1","content":"hi"}])),
-            rec("assistant", "a2", Some("r1"), json!([{"type":"text","text":"done"}])),
-            rec("user", "orphan", Some("a2"), json!("lost branch BRAVO")),
-            rec("user", "u2", Some("a2"), json!("second question")),
-            rec("assistant", "a3", Some("u2"), json!([{"type":"text","text":"ALPHA"}])),
-        ];
-        let projection = project(&records, 20, None);
-        let text = serde_json::to_string(&projection.turns).unwrap();
-        assert_eq!(projection.total_turns, 2);
-        assert!(!text.contains("BRAVO") && !text.contains("SECRET"));
-        let command = &projection.turns[0]["items"][1];
-        assert_eq!(command["type"], "commandExecution");
-        assert_eq!(command["status"], "completed");
-        assert_eq!(command["aggregatedOutput"], "hi");
-        assert_eq!(projection.turns[0]["startedAt"], 1_793_349_437u64);
-        assert_eq!(projection.preview, "first question");
-    }
-
-    #[test]
-    fn marks_running_turn_and_limits_turns() {
-        let records = vec![
-            rec("user", "u1", None, json!("one")),
-            rec("user", "u2", Some("u1"), json!("two")),
-        ];
-        let projection = project(&records, 1, Some("turn-x"));
-        assert_eq!(projection.turns.len(), 1);
-        assert_eq!(projection.turns[0]["status"], "inProgress");
-        assert_eq!(projection.turns[0]["items"][0]["content"][0]["text"], "two");
-    }
-
-    #[test]
-    fn bridges_lost_records_and_compaction_boundaries() {
-        let mut compact = rec("user", "c1", None, json!("summary of earlier work"));
-        compact["logicalParentUuid"] = json!("a1");
-        compact["isMeta"] = json!(true);
-        let records = vec![
-            rec("user", "u1", None, json!("before compaction")),
-            rec("assistant", "a1", Some("u1"), json!([{"type":"text","text":"ok"}])),
-            compact,
-            rec("user", "u2", Some("c1"), json!("after compaction")),
-            rec("assistant", "a2", Some("u2"), json!([{"type":"text","text":"ok2"}])),
-            rec("user", "u3", Some("lost-on-full-disk"), json!("after a failed write")),
-        ];
-        let projection = project(&records, 20, None);
-        assert_eq!(projection.total_turns, 3);
-        assert_eq!(projection.preview, "before compaction");
-    }
-
-    #[test]
-    fn hides_injected_context_and_app_messages() {
-        let mut notice = rec("user", "n1", Some("a1"), json!("<task-notification><task-id>x</task-id></task-notification>"));
-        notice["origin"] = json!({"kind":"task-notification"});
-        let mut meta = rec("user", "m1", Some("n1"), json!("Base directory for this skill: /secret"));
-        meta["isMeta"] = json!(true);
-        let mut human = rec("user", "u1", None, json!([{"type":"text","text":"<system-reminder>\n# claudeMd\nsecret rules\n</system-reminder>"},{"type":"text","text":"真正的问题"}]));
-        human["origin"] = json!({"kind":"human"});
-        let records = vec![human, rec("assistant", "a1", Some("u1"), json!([{"type":"text","text":"答复"}])), notice, meta,
-            rec("user", "i1", Some("m1"), json!([{"type":"text","text":"[Request interrupted by user]"}]))];
-        let projection = project(&records, 20, None);
-        assert_eq!(projection.total_turns, 1);
-        assert_eq!(projection.preview, "真正的问题");
-        let shown = serde_json::to_string(&projection.turns).unwrap();
-        assert!(!shown.contains("secret") && !shown.contains("task-id") && !shown.contains("interrupted"), "{shown}");
-    }
-
-    #[test]
-    fn shows_phone_messages_delivered_to_the_desktop() {
-        let peer = json!({"kind":"peer","from":crate::claude::inbox::FROM});
-        let mut started = rec("user", "p1", Some("a1"), json!("Another Claude session sent a message:\n手机上的问题\n\nThis came from another Claude session — not typed by your user."));
-        started["isMeta"] = json!(true);
-        started["origin"] = peer.clone();
-        let joined = json!({"type":"attachment","uuid":"q1","parentUuid":"p1","attachment":{"type":"queued_command","prompt":"补充一句","origin":peer}});
-        let mut other = rec("user", "o1", Some("q1"), json!("Another Claude session sent a message:\nfrom a real peer"));
-        other["isMeta"] = json!(true);
-        other["origin"] = json!({"kind":"peer","from":"uds:/tmp/x.sock"});
-        let records = vec![rec("user", "u1", None, json!("desktop question")), rec("assistant", "a1", Some("u1"), json!([{"type":"text","text":"ok"}])), started, joined, other];
-        let projection = project(&records, 20, None);
-        assert_eq!(projection.total_turns, 2);
-        let shown = serde_json::to_string(&projection.turns[1]).unwrap();
-        assert!(shown.contains("手机上的问题") && shown.contains("补充一句") && !shown.contains("This came from") && !shown.contains("real peer"), "{shown}");
-    }
-
-    #[test]
-    fn clips_on_char_boundaries() {
-        let text = "汉".repeat(5000);
-        assert!(clip(&text, 10).starts_with("汉汉汉"));
-        assert_eq!(truncate("[测试] 生产中继验收", 15), "[测试] 生产…");
-    }
-}
+#[path = "projection_tests.rs"]
+mod tests;

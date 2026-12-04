@@ -32,7 +32,8 @@ impl Message {
         json!(blocks)
     }
 
-    pub fn peer_text(&self, request: &str) -> Result<String, String> {
+    /// Keep plain user text verbatim; correlation rides in the UDS `msg_id` metadata field.
+    pub fn peer_text(&self) -> Result<String, String> {
         let mut prompt = self.text.clone();
         if !self.images.is_empty() {
             let mut paths = Vec::new();
@@ -54,18 +55,30 @@ impl Message {
             prompt.push_str(IMAGES);
             prompt.push_str(&json!(paths).to_string());
         }
-        Ok(format!("{prompt}\n[ClawKit:{request}]"))
+        Ok(prompt)
     }
 }
 
-/// Parse only the suffix of an authenticated ClawKit peer message.
+/// Parse optional image paths and legacy `[ClawKit:<uuid>]` correlation suffixes
+/// from an authenticated ClawKit peer message.
 pub fn peer_parts(text: &str) -> (&str, Vec<String>, Option<&str>) {
-    let Some((body, end)) = text.trim_end().rsplit_once("\n[ClawKit:") else { return (text, vec![], None); };
-    let Some(id) = end.strip_suffix(']').filter(|v| super::index::is_uuid(v)) else { return (text, vec![], None); };
-    let Some((caption, paths)) = body.rsplit_once(IMAGES) else { return (body, vec![], Some(id)); };
-    let Ok(paths) = serde_json::from_str::<Vec<String>>(paths) else { return (body, vec![], Some(id)); };
+    let trimmed = text.trim_end();
+    let (body, legacy_id) = match trimmed.rsplit_once("\n[ClawKit:") {
+        Some((head, end)) => match end.strip_suffix(']').filter(|v| super::index::is_uuid(v)) {
+            Some(id) => (head, Some(id)),
+            None => (trimmed, None),
+        },
+        None => (trimmed, None),
+    };
+    let split = body.rsplit_once(IMAGES).or_else(|| {
+        body.trim_start()
+            .strip_prefix(IMAGES.trim_start())
+            .map(|paths| ("", paths))
+    });
+    let Some((caption, paths)) = split else { return (body, vec![], legacy_id); };
+    let Ok(paths) = serde_json::from_str::<Vec<String>>(paths) else { return (body, vec![], legacy_id); };
     let ids = paths.iter().take(4).filter_map(|p| Path::new(p).file_stem()?.to_str().filter(|v| valid_id(v)).map(String::from)).collect();
-    (caption, ids, Some(id))
+    (caption, ids, legacy_id)
 }
 
 pub fn history_images(blocks: &Value) -> Vec<Value> {
@@ -78,4 +91,30 @@ pub fn history_images(blocks: &Value) -> Vec<Value> {
             None => json!({"type":"image","unavailable":true}),
         }
     }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_text_leaves_plain_user_message_verbatim() {
+        let msg = Message { text: "所以现在是全部完成了吗？".into(), images: vec![] };
+        assert_eq!(msg.peer_text().unwrap(), "所以现在是全部完成了吗？");
+    }
+
+    #[test]
+    fn peer_parts_handles_clean_legacy_and_image_messages() {
+        let id = "2e41b4d5-8de8-4cf0-b10e-ebc14f2f6c65";
+        let img = "a".repeat(64);
+        assert_eq!(peer_parts("纯原文"), ("纯原文", vec![], None));
+        assert_eq!(peer_parts("保留\n[ClawKit:not-a-uuid]"), ("保留\n[ClawKit:not-a-uuid]", vec![], None));
+        assert_eq!(peer_parts(&format!("旧消息\n[ClawKit:{id}]")), ("旧消息", vec![], Some(id)));
+        let with_img = format!("看图{IMAGES}[\"/tmp/{img}.png\"]");
+        assert_eq!(peer_parts(&with_img), ("看图", vec![img.clone()], None));
+        let img_only = format!("{IMAGES}[\"/tmp/{img}.jpg\"]");
+        assert_eq!(peer_parts(&img_only), ("", vec![img.clone()], None));
+        let legacy_img = format!("看图{IMAGES}[\"/tmp/{img}.png\"]\n[ClawKit:{id}]");
+        assert_eq!(peer_parts(&legacy_img), ("看图", vec![img], Some(id)));
+    }
 }

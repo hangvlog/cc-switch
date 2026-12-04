@@ -64,6 +64,7 @@ pub struct Live {
     pub status: String,
     /// Cross-session inbox of that process; phone messages are delivered here.
     pub socket: Option<PathBuf>,
+    pub updated_at: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -151,12 +152,17 @@ fn live_record(record: &Value) -> Option<(&str, Live)> {
         host: record["hostSessionId"].as_str().map(str::to_owned),
         status: record["status"].as_str().unwrap_or("unknown").into(),
         socket: record["messagingSocketPath"].as_str().map(PathBuf::from).filter(|p| p.is_absolute()),
+        updated_at: record["updatedAt"].as_u64().unwrap_or(0),
     }))
+}
+
+fn live_rank(process: &Live) -> (bool, u64, i64) {
+    (process.socket.as_deref().is_some_and(Path::exists), process.updated_at, process.pid)
 }
 
 /// CLI session id -> process currently attached to it (desktop or terminal).
 pub fn live_processes(paths: &Paths) -> HashMap<String, Live> {
-    let mut live = HashMap::new();
+    let mut live: HashMap<String, Live> = HashMap::new();
     let Ok(entries) = fs::read_dir(paths.claude_home.join("sessions")) else { return live };
     for path in entries.flatten().map(|e| e.path()) {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -164,7 +170,10 @@ pub fn live_processes(paths: &Paths) -> HashMap<String, Live> {
         }
         let Some(record) = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
         if let Some((id, process)) = live_record(&record) {
-            live.insert(id.to_owned(), process);
+            let replace = live.get(id).is_none_or(|cur| live_rank(&process) > live_rank(cur));
+            if replace {
+                live.insert(id.to_owned(), process);
+            }
         }
     }
     live
@@ -370,3 +379,4 @@ pub fn resolve(paths: &Paths, id: &str) -> Result<Session, String> {
     sessions(paths, true).into_iter().find(|s| s.id == id || cli_id == Some(s.cli_id.as_str()))
         .ok_or_else(|| "电脑上找不到这个 Claude 会话".into())
 }
+

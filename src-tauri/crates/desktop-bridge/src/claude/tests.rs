@@ -173,7 +173,7 @@ fn reports_unread_waiting_and_searches_sent_messages() {
 #[test]
 fn delivers_to_the_process_the_desktop_runs() {
     use std::{io::{BufRead, BufReader, Write}, os::unix::net::UnixListener};
-    let f = fixture();
+    let mut f = fixture();
     let sessions = f.root.path().join("claude-home/sessions");
     fs::create_dir_all(&sessions).unwrap();
     let socket = std::path::PathBuf::from(format!("/tmp/clawkit-inbox-test-{}.sock", uuid::Uuid::new_v4().simple()));
@@ -196,24 +196,44 @@ fn delivers_to_the_process_the_desktop_runs() {
     assert!(detail["thread"]["desktop"]["activeTurnId"].is_null());
 
     let transcript = f.root.path().join("claude-home/projects").join(index::encode_project(&f.cwd)).join(format!("{CLI_ID}.jsonl"));
+    listener.set_nonblocking(true).unwrap();
     let inbox = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("inbox accept failed: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
         let lines: Vec<Value> = BufReader::new(stream).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
-        let id = lines[1]["uuid"].as_str().unwrap().to_string();
+        let msg_id = lines[1]["msg_id"].as_str().unwrap().to_string();
         let mut file = fs::OpenOptions::new().append(true).open(&transcript).unwrap();
-        writeln!(file, "\n{}", json!({"type":"user","uuid":id,"parentUuid":"a1","isMeta":true,"origin":{"kind":"peer","from":inbox::FROM},
+        // Simulate Claude 2.1.x minting a new record UUID while preserving origin.msg_id.
+        writeln!(file, "\n{}", json!({"type":"user","uuid":uuid::Uuid::new_v4().to_string(),"parentUuid":"a1","isMeta":true,"origin":{"kind":"peer","from":inbox::FROM,"msg_id":msg_id},
             "timestamp":"2026-10-30T08:38:00.000Z","message":{"role":"user","content":format!("Another Claude session sent a message:\n{}\n\nThis came from another Claude session — not typed by your user.", lines[1]["message"]["content"].as_str().unwrap())}})).unwrap();
-        lines
+        (lines, listener)
     });
     let request = uuid::Uuid::new_v4().to_string();
     let receipt = f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":request,"text":"从手机发到电脑"})).unwrap();
-    let lines = inbox.join().unwrap();
+    let (lines, listener) = inbox.join().unwrap();
     assert_eq!(lines[0], json!({"type":"auth","token":"0123456789abcdef0123456789abcdef"}));
-    assert_eq!((lines[1]["from"].as_str(), lines[1]["uuid"].as_str()), (Some(inbox::FROM), Some(request.as_str())));
+    assert_eq!((lines[1]["from"].as_str(), lines[1]["uuid"].as_str(), lines[1]["msg_id"].as_str()), (Some(inbox::FROM), Some(request.as_str()), Some(request.as_str())));
+    assert_eq!(lines[1]["message"]["content"], "从手机发到电脑", "plain user text must not carry a [ClawKit:] suffix");
     assert_eq!((receipt["deliveredTo"].as_str(), receipt["recorded"].as_bool()), (Some("desktop"), Some(true)));
     assert_eq!(f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":request,"text":"从手机发到电脑"})).unwrap(), receipt);
+    // Simulate a remote-service restart: clearing in-memory receipts must still avoid duplicate delivery.
+    f.claude.turns = runner::Turns::default();
+    assert_eq!(f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":request,"text":"从手机发到电脑"})).unwrap(), receipt);
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    fs::write(sessions.join(format!("{pid}.json")), json!({"pid":pid,"sessionId":CLI_ID,"status":"busy","messagingSocketPath":socket}).to_string()).unwrap();
     let read = f.claude.dispatch("claude/thread/read", &json!({"threadId":LOCAL_ID})).unwrap();
     let last = read["thread"]["turns"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["status"], "inProgress");
+    assert!(last["clawkitTurnId"].is_null());
+    assert_eq!(last["items"][0]["clientId"], request);
     assert_eq!(last["items"][0]["content"][0]["text"], "从手机发到电脑");
     let _ = fs::remove_file(&socket);
 }

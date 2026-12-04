@@ -24,10 +24,11 @@ fn peer_token(paths: &Paths, pid: i64) -> Option<String> {
     })
 }
 
-/// The transcript record the inbox writes takes `uuid` from the message, so the
-/// request id doubles as a delivery receipt.
+/// Send `msg_id` alongside `uuid` so Claude Code records the request UUID in
+/// `origin.msg_id` without modifying the user's message text; `uuid` remains
+/// for older builds and `--messaging-socket-path` hosts.
 pub fn message_line(request_id: &str, text: &str) -> String {
-    json!({"type":"user","from":FROM,"uuid":request_id,"message":{"role":"user","content":text}}).to_string()
+    json!({"type":"user","from":FROM,"uuid":request_id,"msg_id":request_id,"message":{"role":"user","content":text}}).to_string()
 }
 
 #[cfg(unix)]
@@ -63,7 +64,36 @@ pub fn deliver(_: &Paths, _: &Live, _: &str, _: &str) -> Result<(), String> {
     Err("此会话正在电脑上打开，暂不能从手机发送".into())
 }
 
-/// Whether the record with this uuid has reached the end of the transcript.
+fn record_matches_request(record: &Value, request_id: &str) -> bool {
+    if record["uuid"].as_str() == Some(request_id) {
+        return true;
+    }
+    match record["type"].as_str() {
+        Some("user") => {
+            if record["origin"]["msg_id"].as_str() == Some(request_id) {
+                return true;
+            }
+            record["origin"]["kind"] == "peer"
+                && record["origin"]["from"].as_str() == Some(FROM)
+                && super::projection::legacy_peer_request_id(record) == Some(request_id)
+        }
+        Some("attachment") if record["attachment"]["type"] == "queued_command" => {
+            let att = &record["attachment"];
+            if att["source_uuid"].as_str() == Some(request_id)
+                || att["origin"]["msg_id"].as_str() == Some(request_id)
+            {
+                return true;
+            }
+            att["origin"]["kind"] == "peer"
+                && att["origin"]["from"].as_str() == Some(FROM)
+                && super::projection::legacy_peer_request_id(record) == Some(request_id)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the transcript already records a user or queued_command entry for
+/// this request ID (via `origin.msg_id`, `uuid`, `source_uuid`, or legacy suffix).
 pub fn recorded(transcript: &Path, request_id: &str) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     const TAIL: u64 = 2 * 1024 * 1024;
@@ -73,10 +103,13 @@ pub fn recorded(transcript: &Path, request_id: &str) -> bool {
     if file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).is_err() || file.read_to_end(&mut tail).is_err() {
         return false;
     }
-    // `uuid` when it starts a turn, `source_uuid` when queued into a running one.
-    let needle = format!("uuid\":\"{request_id}\"");
     let tail = String::from_utf8_lossy(&tail);
-    tail.contains(&needle) || tail.contains(&format!("[ClawKit:{request_id}]"))
+    if !tail.contains(request_id) {
+        return false;
+    }
+    tail.lines().filter(|line| line.contains(request_id)).any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|record| record_matches_request(&record, request_id))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,5 +186,25 @@ mod tests {
         fs::write(repo.join(".claude/settings.json"), r#"{"crossSessionInbound":"accept"}"#).unwrap();
         fs::write(home.join("settings.json"), r#"{"crossSessionInbound":"refuse"}"#).unwrap();
         assert_eq!(inbound(&p, cwd, Some("acceptEdits")), Inbound::Refuse);
+    }
+
+    #[test]
+    fn recorded_matches_structured_msg_id_and_ignores_unrelated_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let id_user = "02e41623-53b8-4786-b3c0-f075c354bd8b";
+        let id_queued = "76a8df19-c1a7-4b2a-940a-f296da0245d8";
+        let id_legacy = "2e41b4d5-8de8-4cf0-b10e-ebc14f2f6c65";
+        let id_noise = "11111111-2222-4333-8444-555555555555";
+        fs::write(&path, [
+            json!({"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":format!("mentioned [ClawKit:{id_noise}]")}]}}),
+            json!({"type":"user","uuid":"minted-1","origin":{"kind":"peer","from":FROM,"msg_id":id_user},"message":{"role":"user","content":"Another Claude session sent a message:\n纯原文\n\nThis came from another Claude session — ..."}}),
+            json!({"type":"attachment","uuid":"att-1","attachment":{"type":"queued_command","source_uuid":"minted-2","prompt":"插话","origin":{"kind":"peer","from":FROM,"msg_id":id_queued}}}),
+            json!({"type":"user","uuid":"minted-3","origin":{"kind":"peer","from":FROM},"message":{"role":"user","content":format!("Another Claude session sent a message:\n旧消息\n[ClawKit:{id_legacy}]\n\nThis came from another Claude session — ...")}}),
+        ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        assert!(recorded(&path, id_user));
+        assert!(recorded(&path, id_queued));
+        assert!(recorded(&path, id_legacy));
+        assert!(!recorded(&path, id_noise));
     }
 }

@@ -257,8 +257,10 @@ impl Claude {
         let path = session.transcript.as_ref().ok_or("电脑上没有这个会话的记录")?;
         let limit = params["limit"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
         let running = self.turns.running(&session.cli_id).map(|r| r.turn_id.clone());
+        let desktop_busy = running.is_none()
+            && session.live.as_ref().is_some_and(|l| cfg!(unix) && l.socket.is_some() && l.status == "busy");
         let records = projection::read_records(path)?;
-        let projection = projection::project(&records, limit, running.as_deref());
+        let projection = projection::project(&records, limit, running.as_deref(), desktop_busy);
         let mut thread = self.summary(&session, Some(&records));
         // After the desktop imports a phone-created session, keep the id the phone asked for.
         thread["id"] = json!(params["threadId"]);
@@ -292,7 +294,7 @@ impl Claude {
             return Err("正在执行，可等待完成或停止".into());
         }
         if let Some(live) = session.live.as_ref() {
-            return self.deliver(&session, live, id, &message.peer_text(id)?);
+            return self.deliver(&session, live, id, &message.peer_text()?);
         }
         let gateway = gateway::gateway(&self.paths)?;
         let model = gateway.select_model(None, session.model.as_deref())?;
@@ -304,6 +306,12 @@ impl Claude {
     /// Hand the message to the process the desktop runs for this session; it
     /// runs (or joins) the turn there and the desktop shows it.
     fn deliver(&self, session: &index::Session, live: &index::Live, id: &str, text: &str) -> Result<Value, String> {
+        let transcript = session.transcript.as_deref().ok_or("电脑上没有这个会话的记录")?;
+        if inbox::recorded(transcript, id) {
+            let receipt = json!({"threadId":session.id,"turnId":id,"accepted":true,"deliveredTo":"desktop","recorded":true});
+            self.turns.remember(id, &receipt);
+            return Ok(receipt);
+        }
         if live.socket.is_some() {
             let mut mode = session.permission_mode.as_deref();
             #[cfg(target_os = "macos")]
@@ -319,7 +327,6 @@ impl Claude {
             }
         }
         inbox::deliver(&self.paths, live, id, text)?;
-        let transcript = session.transcript.as_deref().ok_or("电脑上没有这个会话的记录")?;
         let mut recorded = false;
         for _ in 0..20 {
             recorded = inbox::recorded(transcript, id);
