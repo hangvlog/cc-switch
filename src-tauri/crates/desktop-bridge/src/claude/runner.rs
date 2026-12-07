@@ -89,6 +89,7 @@ impl Turns {
 
     pub fn remember(&self, request_id: &str, receipt: &Value) {
         if let Ok(mut receipts) = self.receipts.lock() {
+            receipts.retain(|(id, _)| id != request_id);
             if receipts.len() >= MAX_RECEIPTS { receipts.remove(0); }
             receipts.push((request_id.into(), receipt.clone()));
         }

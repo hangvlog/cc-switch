@@ -7,12 +7,15 @@ mod activity;
 #[cfg(unix)]
 mod approval_history;
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 mod native_mode;
+#[allow(dead_code)]
 mod adopt;
 mod gateway;
 mod inbox;
 mod message;
 #[cfg(unix)]
+#[allow(dead_code)]
 mod native_create;
 #[cfg(unix)]
 mod native_approval;
@@ -215,7 +218,7 @@ impl Claude {
             summary["parentId"] = json!(parents.get(s.id.as_str()));
             summary["forkedFrom"] = json!(s.forked_from);
             summary["lineage"] = json!(s.lineage);
-            summary["groupId"] = json!(layout.resolved_group(&s.id, &parents));
+            summary["groupId"] = json!(layout.resolved_group(&s.id, &parents).or_else(|| s.group_id.clone()));
             summary["pinned"] = json!(layout.pinned.contains(&s.id));
             summary
         }).collect();
@@ -241,16 +244,23 @@ impl Claude {
 
     fn read(&self, params: &Value) -> Result<Value, String> {
         let session = index::resolve(&self.paths, params["threadId"].as_str().unwrap_or(""))?;
-        let path = session.transcript.as_ref().ok_or("电脑上没有这个会话的记录")?;
         let limit = params["limit"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
         let running = self.turns.running(&session.cli_id).map(|r| r.turn_id.clone());
         let desktop_busy = running.is_none()
             && session.live.as_ref().is_some_and(|l| cfg!(unix) && l.socket.is_some() && l.status == "busy");
-        let records = projection::read_records(path)?;
-        let projection = projection::project(&records, limit, running.as_deref(), desktop_busy);
+        let projection = match session.transcript.as_ref() {
+            Some(path) => {
+                let records = projection::read_records(path)?;
+                projection::project(&records, limit, running.as_deref(), desktop_busy)
+            }
+            None if running.is_some() => projection::Projection { turns: vec![], preview: String::new(), total_turns: 0 },
+            None => return Err("电脑上没有这个会话的记录".into()),
+        };
+        let layout = sidebar::read(self.paths.app_data.as_deref());
         let mut thread = self.summary(&session, None);
         // After the desktop imports a phone-created session, keep the id the phone asked for.
         thread["id"] = json!(params["threadId"]);
+        thread["groupId"] = json!(layout.assignments.get(&session.id).cloned().or_else(|| session.group_id.clone()));
         thread["preview"] = json!(projection.preview);
         thread["turns"] = Value::Array(projection.turns);
         thread["totalTurns"] = json!(projection.total_turns);
@@ -300,15 +310,9 @@ impl Claude {
             return Ok(receipt);
         }
         if live.socket.is_some() {
-            let mut mode = session.permission_mode.as_deref();
-            #[cfg(target_os = "macos")]
-            if live.host.as_deref() == Some(session.id.as_str()) && permission_mode(&self.paths, mode) == "bypassPermissions" {
-                if let Some(reason) = inbox::blocked_reason(inbox::inbound(&self.paths, &session.cwd, Some("bypassPermissions"))) {
-                    return Err(reason.into());
-                }
-                native_mode::ensure(&self.paths, session)?;
-                mode = Some("bypassPermissions");
-            }
+            // Deliver silently over the live session's local UDS inbox without
+            // stealing focus or driving the user's Claude Desktop window.
+            let mode = session.permission_mode.as_deref();
             if let Some(reason) = inbox::blocked_reason(inbox::inbound(&self.paths, &session.cwd, mode)) {
                 return Err(reason.into());
             }
@@ -329,7 +333,8 @@ impl Claude {
 
     fn create(&self, params: &Value) -> Result<Value, String> {
         let id = request_id(params)?;
-        #[cfg(not(unix))]
+        #[cfg(unix)]
+        let _guard = self.create_lock.lock().map_err(|_| "会话创建状态不可用")?;
         if let Some(receipt) = self.turns.receipt(id) {
             return Ok(receipt);
         }
@@ -357,32 +362,35 @@ impl Claude {
         if !sessions.iter().any(|s| s.cwd == cwd) || !Path::new(cwd).is_dir() {
             return Err("只能在电脑上已有 Claude 会话的项目目录里新建".into());
         }
+        let thread_id = format!("cli:{id}");
+        let registered = index::read_registry(&self.paths).iter().any(|e| e["cliSessionId"] == id);
+        if index::find_transcript(&self.paths, id, cwd).is_some() {
+            if registered {
+                let receipt = json!({"threadId":thread_id,"turnId":id,"groupId":group_id,"accepted":true});
+                self.turns.remember(id, &receipt);
+                return Ok(receipt);
+            }
+            return Err("此请求编号已被其他 Claude 会话使用".into());
+        }
+        #[cfg(unix)]
+        if index::imported_session(&self.paths, id)?.is_some() {
+            return Err("此请求编号已被其他 Claude 会话使用".into());
+        }
         let gateway = gateway::gateway(&self.paths)?;
         let previous = sessions.iter().filter(|s| s.cwd == cwd && !s.archived).find_map(|s| s.model.as_deref());
         let explicit = params.get("model").filter(|v| !v.is_null())
             .map(|v| v.as_str().ok_or("模型名称必须为字符串")).transpose()?;
         let model = gateway.select_model(explicit, previous)?;
-        #[cfg(unix)]
-        { self.create_native(id,cwd,target_group,&message,&gateway,&model) }
-        #[cfg(not(unix))]
-        {
-        let cli_id = uuid::Uuid::new_v4().to_string();
-        let launch = self.launch(&gateway, cwd, ["--session-id", &cli_id], &model, None, None)?;
-        index::remember(&self.paths, &cli_id, cwd, &model, &projection::truncate(if message.text.is_empty() { "图片" } else { &message.text }, 60))?;
-        // Only the desktop's index makes the session appear there; ask it to import
-        // the transcript once this process has exited, so it never has two writers.
-        let (paths, adopter, events) = (self.paths.clone(), self.adopter.clone(), self.events.clone());
-        let (session_id, folder) = (cli_id.clone(), cwd.to_string());
-        let after: runner::AfterExit = Box::new(move || {
-            if index::find_transcript(&paths, &session_id, &folder).is_none() {
-                return;
-            }
-            let result = adopter(&session_id);
-            events.push(json!({"method":"claude/event","params":{"threadId":format!("cli:{session_id}"),"kind":"desktopImport",
-                "accepted":result.is_ok(),"error":result.err()}}));
-        });
-        self.turns.start(&self.events, &cli_id, &format!("cli:{cli_id}"), id, &message.content(), launch, Some(after))
-        }
+        // Run phone-created sessions headlessly via the official CLI with the user's
+        // permission mode and target sidebar groupId, so creating a session on mobile
+        // never steals focus, opens menus, or navigates the user's Claude Desktop window.
+        let launch = self.launch(&gateway, cwd, ["--session-id", id], &model, None, None)?;
+        let title = projection::truncate(if message.text.is_empty() { "图片" } else { &message.text }, 60);
+        index::remember(&self.paths, id, cwd, &model, &title, group_id)?;
+        let mut receipt = self.turns.start(&self.events, id, &thread_id, id, &message.content(), launch, None)?;
+        receipt["groupId"] = json!(group_id);
+        self.turns.remember(id, &receipt);
+        Ok(receipt)
     }
 
     #[cfg(test)]

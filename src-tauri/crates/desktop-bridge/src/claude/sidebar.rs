@@ -112,7 +112,7 @@ impl Sidebar {
                 if s.archived != pass_archived || s.cwd.is_empty() || !Path::new(&s.cwd).is_dir() {
                     continue;
                 }
-                if self.resolved_group(&s.id, &parents).as_deref() != Some(group_id) {
+                if self.resolved_group(&s.id, &parents).as_deref().or(s.group_id.as_deref()) != Some(group_id) {
                     continue;
                 }
                 if !seen.insert(s.cwd.clone()) {
