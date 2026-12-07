@@ -140,6 +140,10 @@ fn mirrors_desktop_sidebar_lineage_and_activity() {
     let ids: Vec<&str> = list["sections"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["pinned", "cg-1", "sessions"]);
     assert_eq!(list["sections"][1]["collapsed"], true);
+    assert_eq!(list["sections"][1]["cwd"], f.cwd);
+    assert_eq!(list["sections"][1]["cwds"], json!([f.cwd]));
+    let bad_group = f.claude.dispatch("claude/thread/create", &json!({"groupId":"cg-2","cwd":f.cwd,"requestId":uuid::Uuid::new_v4().to_string(),"text":"x"})).unwrap_err();
+    assert!(bad_group.contains("项目分组"), "{bad_group}");
     let fork = list["data"].as_array().unwrap().iter().find(|t| t["id"] == fork_id).unwrap();
     assert_eq!(fork["parentId"], LOCAL_ID);
     assert_eq!(fork["lineage"], "fork");

@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 
 fn rec(kind: &str, uuid: &str, parent: Option<&str>, content: Value) -> Value {
     json!({"type":kind,"uuid":uuid,"parentUuid":parent,"timestamp":"2026-10-30T08:37:17.130Z",
@@ -6,13 +7,17 @@ fn rec(kind: &str, uuid: &str, parent: Option<&str>, content: Value) -> Value {
 }
 
 #[test]
-fn follows_the_resumed_branch_and_folds_tool_results() {
+fn follows_the_resumed_branch_and_keeps_only_user_and_final_assistant() {
     let records = vec![
         json!({"type":"api-request-blob","message":{"role":"system","content":"SECRET SYSTEM PROMPT"}}),
         rec("user", "u1", None, json!("first question")),
-        rec("assistant", "a1", Some("u1"), json!([{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo hi"}}])),
-        rec("user", "r1", Some("a1"), json!([{"type":"tool_result","tool_use_id":"t1","content":"hi"}])),
-        rec("assistant", "a2", Some("r1"), json!([{"type":"text","text":"done"}])),
+        rec("assistant", "a0", Some("u1"), json!([
+            {"type":"thinking","thinking":"internal chain of thought"},
+            {"type":"text","text":"intermediate progress note"},
+            {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo hi"}}
+        ])),
+        rec("user", "r1", Some("a0"), json!([{"type":"tool_result","tool_use_id":"t1","content":"hi"}])),
+        rec("assistant", "a2", Some("r1"), json!([{"type":"text","text":"final answer one"}])),
         rec("user", "orphan", Some("a2"), json!("lost branch BRAVO")),
         rec("user", "u2", Some("a2"), json!("second question")),
         rec("assistant", "a3", Some("u2"), json!([{"type":"text","text":"ALPHA"}])),
@@ -21,12 +26,52 @@ fn follows_the_resumed_branch_and_folds_tool_results() {
     let text = serde_json::to_string(&projection.turns).unwrap();
     assert_eq!(projection.total_turns, 2);
     assert!(!text.contains("BRAVO") && !text.contains("SECRET"));
-    let command = &projection.turns[0]["items"][1];
-    assert_eq!(command["type"], "commandExecution");
-    assert_eq!(command["status"], "completed");
-    assert_eq!(command["aggregatedOutput"], "hi");
+    assert!(!text.contains("internal chain of thought") && !text.contains("intermediate progress note"));
+    assert!(!text.contains("commandExecution") && !text.contains("reasoning") && !text.contains("echo hi"));
+    let turn0_items = projection.turns[0]["items"].as_array().unwrap();
+    assert_eq!(turn0_items.len(), 2);
+    assert_eq!(turn0_items[0]["type"], "userMessage");
+    assert_eq!(turn0_items[1]["type"], "agentMessage");
+    assert_eq!(turn0_items[1]["text"], "final answer one");
     assert_eq!(projection.turns[0]["startedAt"], 1_793_349_437u64);
     assert_eq!(projection.preview, "first question");
+}
+
+#[test]
+fn streams_transcripts_beyond_64mb_without_error_and_projects_lean_messages() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.jsonl");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let blob = "B".repeat(1024 * 1024);
+    // Write > 65 MiB of non-chain api-request-blob and tool_result noise.
+    for i in 0..40 {
+        writeln!(file, r#"{{"type":"api-request-blob","seq":{i},"payload":"{blob}"}}"#).unwrap();
+    }
+    writeln!(file, "{}", rec("user", "u1", None, json!("大文件问题"))).unwrap();
+    writeln!(file, "{}", rec("assistant", "a1", Some("u1"), json!([
+        {"type":"thinking","thinking":"secret thoughts"},
+        {"type":"text","text":"中间过程说明"},
+        {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cat huge"}}
+    ]))).unwrap();
+    let mut prev = "a1".to_string();
+    for i in 0..26 {
+        let rid = format!("r{i}");
+        writeln!(file, "{}", json!({"type":"user","uuid":rid,"parentUuid":prev,"timestamp":"2026-10-30T08:37:18.000Z",
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":blob}]}})).unwrap();
+        prev = rid;
+    }
+    writeln!(file, "{}", rec("assistant", "a_final", Some(&prev), json!([{"type":"text","text":"最终完整结论"}]))).unwrap();
+    file.flush().unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 65 * 1024 * 1024);
+
+    let records = read_records(&path).unwrap();
+    let proj = project(&records, 20, None, false);
+    assert_eq!(proj.total_turns, 1);
+    let items = proj.turns[0]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["content"][0]["text"], "大文件问题");
+    assert_eq!(items[1]["text"], "最终完整结论");
 }
 
 #[test]

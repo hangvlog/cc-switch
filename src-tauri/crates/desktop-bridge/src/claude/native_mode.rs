@@ -1,7 +1,7 @@
 //! Claude Desktop downgrades imported CLI sessions. Restore the local user's
 //! selection on the single native writer before delivering the phone message,
 //! and restore the user's active desktop window/session once UI control ends.
-use super::{adopt, index, permission_mode, Paths};
+use super::{adopt, inbox, index, permission_mode, sidebar, Paths};
 use serde_json::Value;
 use std::{
     ffi::{c_void, CString},
@@ -12,7 +12,15 @@ use std::{
 };
 
 extern "C" {
+    #[cfg(not(test))]
+    fn clawkit_claude_ax_trusted() -> i32;
     fn clawkit_claude_select_bypass(session_id: *const std::ffi::c_char) -> i32;
+    #[cfg(not(test))]
+    fn clawkit_claude_move_to_section(
+        session_id: *const std::ffi::c_char,
+        session_title: *const std::ffi::c_char,
+        section_name: *const std::ffi::c_char,
+    ) -> i32;
     #[cfg(not(test))]
     fn clawkit_claude_capture_ui() -> *mut c_void;
     fn clawkit_claude_restore_ui(snapshot: *mut c_void, imported_session_id: *const std::ffi::c_char) -> i32;
@@ -78,6 +86,108 @@ fn opted_in(paths: &Paths, id: &str) -> bool {
             fs::read_dir(account.path()).into_iter().flatten().flatten()
                 .any(|org| org.path().join(format!("{id}.json")).is_file())
     })
+}
+
+fn opted_in_any(paths: &Paths) -> bool {
+    let Some(base) = paths.app_data.as_ref() else { return false };
+    let config = fs::read(base.join("claude_desktop_config.json")).ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let Some(config) = config else { return false };
+    config["preferences"]["bypassPermissionsOptInByAccount"]
+        .as_object()
+        .is_some_and(|map| map.values().any(|v| v == true))
+}
+
+fn ax_trusted() -> bool {
+    #[cfg(test)]
+    { true }
+    #[cfg(not(test))]
+    { unsafe { clawkit_claude_ax_trusted() == 1 } }
+}
+
+/// Fail fast before seeding/importing a new session so a missing macOS
+/// Accessibility grant or Claude opt-in never leaves an orphan `/rename`-only session.
+pub(super) fn preflight_create(paths: &Paths, cwd: &str, needs_group: bool) -> Result<(), String> {
+    let needs_bypass = permission_mode(paths, None) == "bypassPermissions";
+    if needs_bypass {
+        if let Some(reason) = inbox::blocked_reason(inbox::inbound(paths, cwd, Some("bypassPermissions"))) {
+            return Err(reason.into());
+        }
+        if paths.app_data.as_ref().is_some_and(|b| b.join("claude_desktop_config.json").is_file())
+            && !opted_in_any(paths)
+        {
+            return Err("当前 Claude 桌面账户未开启 Bypass permissions。请在 Claude 的 Code 设置中启用后重试".into());
+        }
+    }
+    if (needs_bypass || needs_group) && !ax_trusted() {
+        return Err("请在 Mac 系统设置的「隐私与安全性 → 辅助功能」允许 ClawKit Desktop，或在 Claude 中为此会话选择 Bypass permissions".into());
+    }
+    Ok(())
+}
+
+fn assigned_to(paths: &Paths, session_id: &str, group_id: &str) -> bool {
+    sidebar::read(paths.app_data.as_deref())
+        .assignments
+        .get(session_id)
+        .map(String::as_str)
+        == Some(group_id)
+}
+
+pub(super) fn assign_section(
+    paths: &Paths,
+    session: &index::Session,
+    group_id: &str,
+    section_name: &str,
+    fallback_title: &str,
+    already_opened: bool,
+) -> Result<(), String> {
+    if assigned_to(paths, &session.id, group_id) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    {
+        let _ = (section_name, fallback_title, already_opened);
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    {
+        let _lock = SELECTOR.lock().map_err(|_| "无法访问 Claude 分组菜单")?;
+        if assigned_to(paths, &session.id, group_id) {
+            return Ok(());
+        }
+        let mut ui_guard = if already_opened { None } else { Some(UiGuard::capture()) };
+        if !already_opened {
+            adopt::open(&session.cli_id)?;
+            if let Some(guard) = ui_guard.as_mut() {
+                guard.mark_navigated(session.id.clone());
+            }
+        }
+        let title = if session.title.trim().is_empty() { fallback_title } else { session.title.as_str() };
+        let c_id = CString::new(session.id.as_str()).map_err(|_| "Claude 会话编号无效")?;
+        let c_title = CString::new(title).map_err(|_| "Claude 会话标题无效")?;
+        let c_section = CString::new(section_name).map_err(|_| "Claude 分组名称无效")?;
+        let mut code = unsafe { clawkit_claude_move_to_section(c_id.as_ptr(), c_title.as_ptr(), c_section.as_ptr()) };
+        if code == 2 && already_opened {
+            adopt::open(&session.cli_id)?;
+            code = unsafe { clawkit_claude_move_to_section(c_id.as_ptr(), c_title.as_ptr(), c_section.as_ptr()) };
+        }
+        match code {
+            0 => (),
+            1 => return Err("请在 Mac 系统设置的「隐私与安全性 → 辅助功能」允许 ClawKit Desktop，再将新会话归入目标项目分组".into()),
+            2 => return Err("Claude 未显示目标会话，未能将其移入所选项目分组".into()),
+            _ => return Err(format!("未能将新会话移入项目分组「{section_name}」，请核对 Claude 侧边栏分组名称后重试")),
+        }
+        for _ in 0..25 {
+            if assigned_to(paths, &session.id, group_id) {
+                if let Some(mut guard) = ui_guard {
+                    guard.restore();
+                }
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(format!("Claude 尚未保存新会话到项目分组「{section_name}」，请重试"))
+    }
 }
 
 pub(super) fn ensure(paths: &Paths, session: &index::Session) -> Result<(), String> {

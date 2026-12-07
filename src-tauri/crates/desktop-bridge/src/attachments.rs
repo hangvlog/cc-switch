@@ -61,9 +61,20 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
+pub(crate) fn image_mime(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
+    else if b.starts_with(&[255, 216, 255]) { Some("image/jpeg") }
+    else if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" { Some("image/webp") }
+    else { None }
+}
 pub(crate) fn valid_image(b: &[u8]) -> bool {
-    (b.starts_with(b"\x89PNG\r\n\x1a\n") && b.len() >= 24)
-        || (b.starts_with(&[255, 216, 255]) && b.ends_with(&[255, 217]))
+    match image_mime(b) {
+        Some("image/png") => b.len() >= 24,
+        // Android/camera JPEGs can include trailing metadata bytes after EOI (FF D9).
+        Some("image/jpeg") => b.len() >= 12 && b.windows(2).any(|w| w == [255, 217]),
+        Some("image/webp") => b.len() >= 16,
+        _ => false,
+    }
 }
 impl Attachments {
     pub fn open(storage: &Path) -> Result<Self, String> {
@@ -146,15 +157,9 @@ impl Attachments {
         if total == 0 || total > MAX as u64 {
             return Err("图片大小无效".into());
         }
-        let mut header = [0; 8];
+        let mut header = [0; 12];
         file.read_exact(&mut header).map_err(|_| "图片格式无效")?;
-        let mime = if header.starts_with(b"\x89PNG\r\n\x1a\n") {
-            "image/png"
-        } else if header.starts_with(&[255, 216, 255]) {
-            "image/jpeg"
-        } else {
-            return Err("图片格式无效".into());
-        };
+        let mime = image_mime(&header).ok_or("图片格式无效")?;
         let offset = p["offset"]
             .as_u64()
             .filter(|n| *n < total)
@@ -243,7 +248,7 @@ impl Attachments {
             return Ok(json!({"offset":acknowledged}));
         }
         if !valid_image(&bytes) {
-            return Err("请选择 JPEG 或 PNG 图片".into());
+            return Err("请选择 JPEG、PNG 或 WebP 图片".into());
         }
         let id = format!("{:x}", Sha256::digest(&bytes));
         // Completed content is immutable. Keep the part for retries after a lost final reply.
@@ -261,7 +266,7 @@ impl Attachments {
         if !metadata.is_file() || metadata.len() > MAX as u64 { return Err("图片格式或大小无效".into()); }
         let bytes = fs::read(&original).map_err(|_| "图片读取失败")?;
         if !valid_image(&bytes) || format!("{:x}", Sha256::digest(&bytes)) != id { return Err("图片校验失败".into()); }
-        let mime = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
+        let mime = image_mime(&bytes).ok_or("图片格式无效")?;
         Ok((original, bytes, mime))
     }
 
@@ -367,6 +372,15 @@ mod tests {
         assert!(store
             .read(&json!({"imageId":done["imageId"],"offset":24}))
             .is_err());
+        let mut jpeg_trailing = vec![255u8, 216, 255, 224, 0, 16, 74, 70, 73, 70, 255, 217, 0, 0];
+        let jid = store.import_image(&jpeg_trailing).unwrap();
+        assert_eq!(store.claude_image(&jid).unwrap().2, "image/jpeg");
+        jpeg_trailing.truncate(10);
+        assert!(store.import_image(&jpeg_trailing).is_err());
+        let webp = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00";
+        let wid = store.import_image(webp).unwrap();
+        assert_eq!(store.claude_image(&wid).unwrap().2, "image/webp");
+        assert_eq!(store.read(&json!({"imageId":wid,"offset":0})).unwrap()["mimeType"], "image/webp");
         #[cfg(unix)]
         {
             let alias = "f".repeat(64);

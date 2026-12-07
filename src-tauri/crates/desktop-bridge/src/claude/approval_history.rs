@@ -1,8 +1,13 @@
 //! Correlate an official PermissionRequest with the result on its own transcript.
 //! Some CLI versions deliver the result while the local approval hook still waits.
 use super::{activity, projection};
-use serde_json::Value;
-use std::{collections::HashMap, path::Path};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufRead, BufReader},
+    path::Path,
+};
 
 #[derive(Default)]
 pub(super) struct Calls {
@@ -10,8 +15,69 @@ pub(super) struct Calls {
     results: HashMap<String, u64>,
 }
 
+fn read_tool_records(path: &Path) -> Result<Vec<Value>, String> {
+    let file = File::open(path).map_err(|_| "会话记录不可读")?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
+    let mut records = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(|_| "会话记录不可读")? == 0 {
+            break;
+        }
+        if line.contains("\"uuid\"") {
+            if let Ok(raw) = serde_json::from_str::<Value>(&line) {
+                if let Some(uuid) = raw["uuid"].as_str() {
+                    let kind = raw["type"].as_str().unwrap_or("");
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("type".into(), json!(kind));
+                    obj.insert("uuid".into(), json!(uuid));
+                    if let Some(p) = raw["parentUuid"].as_str() {
+                        obj.insert("parentUuid".into(), json!(p));
+                    }
+                    if let Some(lp) = raw["logicalParentUuid"].as_str() {
+                        obj.insert("logicalParentUuid".into(), json!(lp));
+                    }
+                    if raw["isSidechain"] == true {
+                        obj.insert("isSidechain".into(), json!(true));
+                    }
+                    if let Some(ts) = raw["timestamp"].as_str() {
+                        obj.insert("timestamp".into(), json!(ts));
+                    }
+                    if let Some(blocks) = raw["message"]["content"].as_array() {
+                        let kept: Vec<Value> = blocks
+                            .iter()
+                            .filter_map(|b| match b["type"].as_str() {
+                                Some("tool_use") => Some(json!({
+                                    "type": "tool_use",
+                                    "id": b["id"],
+                                    "name": b["name"],
+                                    "input": b["input"],
+                                })),
+                                Some("tool_result") => Some(json!({
+                                    "type": "tool_result",
+                                    "tool_use_id": b["tool_use_id"],
+                                })),
+                                _ => None,
+                            })
+                            .collect();
+                        if !kept.is_empty() {
+                            obj.insert("message".into(), json!({"content": kept}));
+                        }
+                    }
+                    records.push(Value::Object(obj));
+                }
+            }
+        }
+        if line.capacity() > 1024 * 1024 {
+            line = String::new();
+        }
+    }
+    Ok(records)
+}
+
 pub(super) fn read(path: Option<&Path>) -> Calls {
-    path.and_then(|p| projection::read_records(p).ok())
+    path.and_then(|p| read_tool_records(p).ok())
         .map(|records| from_records(&records))
         .unwrap_or_default()
 }

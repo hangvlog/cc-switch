@@ -4,8 +4,10 @@ fn main() {
             return;
         }
         println!("cargo:rerun-if-changed=src/claude/permission_selector.m");
+        println!("cargo:rerun-if-changed=src/claude/sidebar_mover.m");
         cc::Build::new()
             .file("src/claude/permission_selector.m")
+            .file("src/claude/sidebar_mover.m")
             .flag("-fobjc-arc")
             .compile("claude_permission_selector");
         println!("cargo:rustc-link-lib=framework=AppKit");

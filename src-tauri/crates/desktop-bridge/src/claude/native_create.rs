@@ -54,6 +54,7 @@ impl Claude {
         &self,
         id: &str,
         cwd: &str,
+        target_group: Option<(&str, &str)>,
         msg: &message::Message,
         gateway: &gateway::Gateway,
         model: &str,
@@ -68,6 +69,10 @@ impl Claude {
         let owned = native_approval::owns(&self.paths, sid, cwd);
         if has_state && !owned {
             return Err("此请求编号已被其他 Claude 会话使用".into());
+        }
+        #[cfg(target_os = "macos")]
+        if !has_state {
+            super::native_mode::preflight_create(&self.paths, cwd, target_group.is_some())?;
         }
         if !owned {
             native_approval::prepare(&self.paths, cwd, sid)?;
@@ -96,7 +101,8 @@ impl Claude {
             return Err("此发送编号已用于另一条消息".into());
         }
         let thread = format!("local_{sid}");
-        let receipt = |recorded: bool| json!({"threadId":thread,"turnId":id,"accepted":true,"deliveredTo":"desktop","recorded":recorded});
+        let group_id = target_group.map(|(gid, _)| gid);
+        let receipt = |recorded: bool| json!({"threadId":thread,"turnId":id,"groupId":group_id,"accepted":true,"deliveredTo":"desktop","recorded":recorded});
         if sent {
             if let Some(r) = self.turns.receipt(id).filter(|r| r["threadId"] == thread && (r["recorded"] == true || r["deliveredTo"].is_null())) {
                 return Ok(r);
@@ -110,17 +116,17 @@ impl Claude {
         if owned {
             native_approval::prepare(&self.paths, cwd, sid)?;
         }
+        let seed_title: String = msg
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(60)
+            .collect();
+        let seed_title = if seed_title.is_empty() { "图片".to_string() } else { seed_title };
         if !has_state {
-            let title: String = msg
-                .text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(60)
-                .collect();
-            let title = if title.is_empty() { "图片" } else { &title };
             let launch = self.launch(
                 gateway,
                 cwd,
@@ -129,7 +135,7 @@ impl Claude {
                 None,
                 None,
             )?;
-            seed(launch, sid, title)?;
+            seed(launch, sid, &seed_title)?;
         }
         let mut may_open = true;
         #[cfg(target_os = "macos")]
@@ -202,6 +208,10 @@ impl Claude {
                 return Err(reason.into());
             }
             super::native_mode::ensure_in_place(&self.paths, &session, opened_here)?;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((gid, section_name)) = target_group {
+            super::native_mode::assign_section(&self.paths, &session, gid, section_name, &seed_title, opened_here)?;
         }
         #[cfg(target_os = "macos")]
         if let Some(mut guard) = ui_guard.take() {

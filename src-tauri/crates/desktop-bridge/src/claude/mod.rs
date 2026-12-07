@@ -20,6 +20,7 @@ mod native_approval;
 pub use native_approval::maybe_run_hook;
 mod index;
 mod projection;
+mod projection_stream;
 mod runner;
 mod search;
 mod sidebar;
@@ -201,34 +202,20 @@ impl Claude {
     fn list(&self, params: &Value) -> Result<Value, String> {
         let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
         let sessions = index::sessions(&self.paths, params["includeArchived"] == true);
-        let projects: Vec<String> = {
-            let mut cwds: Vec<String> = sessions.iter().map(|s| s.cwd.clone()).filter(|c| !c.is_empty()).collect();
-            cwds.dedup();
-            let mut seen = std::collections::HashSet::new();
-            cwds.retain(|c| seen.insert(c.clone()));
-            cwds
-        };
-        let layout = sidebar::read(self.paths.app_data.as_deref());
+        let projects = sidebar::project_cwds(&sessions);
+        let mut layout = sidebar::read(self.paths.app_data.as_deref());
+        let all_sessions = if params["includeArchived"] == true { None } else { Some(index::sessions(&self.paths, true)) };
+        layout.enrich_sections(all_sessions.as_deref().unwrap_or(&sessions));
         let known: std::collections::HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
         let parents: std::collections::HashMap<&str, &str> = sessions.iter()
             .filter_map(|s| Some((s.id.as_str(), s.started_by.as_deref().filter(|p| *p != s.id && known.contains(p))?)))
             .collect();
-        let group_of = |id: &str| {
-            let mut node = id;
-            for _ in 0..16 {
-                if let Some(group) = layout.assignments.get(node) {
-                    return Some(group.clone());
-                }
-                node = parents.get(node)?;
-            }
-            None
-        };
         let data: Vec<Value> = sessions.iter().take(limit).map(|s| {
             let mut summary = self.summary(s, None);
             summary["parentId"] = json!(parents.get(s.id.as_str()));
             summary["forkedFrom"] = json!(s.forked_from);
             summary["lineage"] = json!(s.lineage);
-            summary["groupId"] = json!(group_of(&s.id));
+            summary["groupId"] = json!(layout.resolved_group(&s.id, &parents));
             summary["pinned"] = json!(layout.pinned.contains(&s.id));
             summary
         }).collect();
@@ -261,7 +248,7 @@ impl Claude {
             && session.live.as_ref().is_some_and(|l| cfg!(unix) && l.socket.is_some() && l.status == "busy");
         let records = projection::read_records(path)?;
         let projection = projection::project(&records, limit, running.as_deref(), desktop_busy);
-        let mut thread = self.summary(&session, Some(&records));
+        let mut thread = self.summary(&session, None);
         // After the desktop imports a phone-created session, keep the id the phone asked for.
         thread["id"] = json!(params["threadId"]);
         thread["preview"] = json!(projection.preview);
@@ -347,8 +334,26 @@ impl Claude {
             return Ok(receipt);
         }
         let message = message::Message::parse(params, &self.attachments)?;
-        let cwd = params["cwd"].as_str().unwrap_or("");
         let sessions = index::sessions(&self.paths, true);
+        let layout = sidebar::read(self.paths.app_data.as_deref());
+        let group_id = params.get("groupId").filter(|v| !v.is_null())
+            .map(|v| v.as_str().filter(|s| !s.is_empty()).ok_or("项目分组编号无效")).transpose()?;
+        let target_group = match group_id {
+            Some(gid) => {
+                let name = layout.manual_section_name(gid).ok_or("所选项目分组在电脑上不存在或已隐藏")?;
+                Some((gid, name))
+            }
+            None => None,
+        };
+        let requested_cwd = params["cwd"].as_str().unwrap_or("");
+        let resolved_cwd = if !requested_cwd.is_empty() {
+            requested_cwd.to_string()
+        } else if let Some((gid, _)) = target_group {
+            layout.section_cwds(gid, &sessions).into_iter().next().ok_or("所选项目分组暂无可用工作目录")?
+        } else {
+            String::new()
+        };
+        let cwd = resolved_cwd.as_str();
         if !sessions.iter().any(|s| s.cwd == cwd) || !Path::new(cwd).is_dir() {
             return Err("只能在电脑上已有 Claude 会话的项目目录里新建".into());
         }
@@ -358,7 +363,7 @@ impl Claude {
             .map(|v| v.as_str().ok_or("模型名称必须为字符串")).transpose()?;
         let model = gateway.select_model(explicit, previous)?;
         #[cfg(unix)]
-        { self.create_native(id,cwd,&message,&gateway,&model) }
+        { self.create_native(id,cwd,target_group,&message,&gateway,&model) }
         #[cfg(not(unix))]
         {
         let cli_id = uuid::Uuid::new_v4().to_string();

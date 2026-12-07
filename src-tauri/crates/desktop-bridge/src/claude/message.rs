@@ -39,7 +39,12 @@ impl Message {
             let mut paths = Vec::new();
             for (original, bytes, mime) in &self.images {
                 // Read selects its image decoder by extension. Both names refer to the same private upload.
-                let path = original.with_extension(if *mime == "image/png" { "png" } else { "jpg" });
+                let ext = match *mime {
+                    "image/png" => "png",
+                    "image/webp" => "webp",
+                    _ => "jpg",
+                };
+                let path = original.with_extension(ext);
                 match fs::hard_link(original, &path) {
                     Ok(()) => (),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -84,8 +89,9 @@ pub fn peer_parts(text: &str) -> (&str, Vec<String>, Option<&str>) {
 pub fn history_images(blocks: &Value) -> Vec<Value> {
     use sha2::{Digest, Sha256};
     blocks.as_array().into_iter().flatten().filter(|b| b["type"] == "image").take(4).map(|b| {
-        let id = b["source"]["data"].as_str().filter(|s| s.len() <= 7_000_000)
-            .and_then(|s| STANDARD.decode(s).ok()).map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        let prehashed = b["clawkitImageId"].as_str().filter(|v| valid_id(v)).map(String::from);
+        let id = prehashed.or_else(|| b["source"]["data"].as_str().filter(|s| s.len() <= 7_000_000)
+            .and_then(|s| STANDARD.decode(s).ok()).map(|bytes| format!("{:x}", Sha256::digest(bytes))));
         match id {
             Some(id) => json!({"type":"image","imageId":id}),
             None => json!({"type":"image","unavailable":true}),

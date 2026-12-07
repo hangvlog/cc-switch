@@ -139,7 +139,7 @@ storage directory and listed as `cli:<uuid>` until imported in the desktop app.
 | `claude/thread/list` | `limit`, `includeArchived` | `{data, total, projects, capability}` |
 | `claude/thread/read` | `threadId`, `limit` | `{thread}` with `turns` and `desktop.approvals` |
 | `claude/turn/start` | `threadId`, `requestId`, `text` | receipt, idempotent per `requestId` |
-| `claude/thread/create` | `cwd`, `requestId`, `text`, `model?` | receipt with `threadId` |
+| `claude/thread/create` | `cwd?`, `groupId?`, `requestId`, `text`, `images?`, `model?` | receipt with `threadId` and optional `groupId` |
 | `claude/turn/interrupt` | `threadId` | `{ok}` |
 | `claude/request/respond` | `threadId`, `requestId`, `decision`, `answers?` | `{ok}` |
 
@@ -169,3 +169,9 @@ Claude 可以在写入工具结果后继续保留等待中的手机审批 hook�
 ### 保持用户原文与活跃桌面会话修复（3.20.20）
 
 向已打开的 Claude Desktop 活跃会话投递手机消息时，不再把 `\n[ClawKit:<requestId>]` 拼入用户正文；请求编号改由 UDS 协议原生 `msg_id` 字段传递，Claude Code 2.1.x 会将其原样写入 `user` 与 `queued_command` 转录行的 `origin.msg_id`，历史 `[ClawKit:<uuid>]` 记录保持兼容解析。投递前会先按结构化转录字段校验该 `requestId` 是否已落盘，避免后台服务重启后的重复投递。同时修复了三处投影与状态偏差：仅过滤 Claude 真实注入的系统标签（保留用户发送的普通 HTML/XML）、使用尾部匹配剥离 peer 尾注（避免引用该英文提示的正文被截断）、桌面活跃执行中将最后一轮标记为 `inProgress`，并在多份同会话进程文件并存时优先选择有效 socket 与最新 `updatedAt`。
+
+### 超大转录流式精简投影、侧边栏分组归属与创建前预检（3.20.21）
+
+- **流式读取与精简投影**：移除 `64 MiB` 单文件上限，改为逐行流式解析并即时丢弃 `api-request-blob`、`tool_result` 正文、思考块及原始图片 base64（仅保留 SHA-256 图片 ID），支持 75 MiB–300+ MiB 超长会话在低内存下毫秒级打开；每轮对话仅保留用户发送的消息（含图片和运行中追加消息）与该轮最后一条非空 AI 回复，彻底忽略思考过程、工具调用与中间进度播报。`approval_history` 同步改为流式读取。
+- **侧边栏项目分组归属**：`claude/thread/list` 过滤 `scratch-workspaces` 与 `.claude/worktrees` 等临时目录，并为每个手动分组补充解析后的真实工作目录（`cwd` / `cwds`）；`claude/thread/create` 支持透传 `groupId`（省略 `cwd` 时自动按分组目录解析），在 macOS 导入新会话并切换 Bypass 后，自动通过辅助功能将新会话移入目标侧边栏分组并核验 `claude_desktop_config.json` 持久化，再恢复用户原桌面窗口与焦点。
+- **创建前辅助功能预检与图片格式兼容**：macOS 在执行 `/rename` 初始化和 `claude://resume` 导入之前先校验 `AXIsProcessTrusted()`、账户 Bypass 启用状态与 `crossSessionInbound` 策略，避免因缺少辅助功能授权留下仅含 `/rename` 的空壳孤儿会话；图片校验放宽含尾部元数据的 JPEG 并新增 WebP（`image/webp`）支持。

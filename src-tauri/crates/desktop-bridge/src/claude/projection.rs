@@ -2,13 +2,9 @@
 //! Only user and assistant content leaves this module: other record types
 //! carry the system prompt, attachments and cost state.
 use serde_json::{json, Value};
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, path::Path};
 
-const MAX_TRANSCRIPT: u64 = 64 * 1024 * 1024;
 const MAX_TEXT: usize = 8000;
-const MAX_OUTPUT: usize = 4000;
-const FILE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
-const COMMAND_TOOLS: [&str; 2] = ["Bash", "PowerShell"];
 
 /// Known Claude Code harness/context wrapper tags; normal user HTML/XML tags
 /// (e.g. `<div>`, `<button>`) are not listed and remain visible.
@@ -61,12 +57,7 @@ pub fn truncate(text: &str, limit: usize) -> String {
 }
 
 pub fn read_records(path: &Path) -> Result<Vec<Value>, String> {
-    let size = fs::metadata(path).map_err(|_| "会话记录不可读")?.len();
-    if size > MAX_TRANSCRIPT {
-        return Err("会话记录过大，请在电脑上查看".into());
-    }
-    let text = fs::read_to_string(path).map_err(|_| "会话记录不可读")?;
-    Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
+    super::projection_stream::read_slim_records(path)
 }
 
 fn conversational(record: &Value) -> bool {
@@ -187,30 +178,24 @@ pub fn starts_turn(record: &Value) -> bool {
         && user_text(&record["message"]["content"]).is_some()
 }
 
-fn tool_item(block: &Value) -> Value {
-    let name = block["name"].as_str().unwrap_or("");
-    let input = &block["input"];
-    let id = block["id"].as_str().unwrap_or("");
-    if COMMAND_TOOLS.contains(&name) {
-        return json!({"type":"commandExecution","id":id,"command":clip(input["command"].as_str().unwrap_or(""),MAX_OUTPUT),"status":"inProgress"});
+fn assistant_text(content: &Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        let trimmed = text.trim();
+        return (!trimmed.is_empty()).then(|| clip(trimmed, MAX_TEXT));
     }
-    if FILE_TOOLS.contains(&name) {
-        let path = input["file_path"].as_str().or(input["notebook_path"].as_str()).unwrap_or("");
-        let kind = if name == "Write" { "add" } else { "update" };
-        return json!({"type":"fileChange","id":id,"changes":[{"path":path,"kind":kind}],"status":"inProgress"});
-    }
-    json!({"type":"dynamicToolCall","id":id,"tool":name,"arguments":clip(&input.to_string(),1000),"status":"inProgress"})
+    let blocks = content.as_array()?;
+    let joined: Vec<&str> = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    (!joined.is_empty()).then(|| clip(&joined.join("\n"), MAX_TEXT))
 }
 
-fn result_text(block: &Value) -> String {
-    match &block["content"] {
-        Value::String(text) => clip(text, MAX_OUTPUT),
-        Value::Array(parts) => clip(&parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"), MAX_OUTPUT),
-        _ => String::new(),
-    }
-}
-
-/// Items for one user/assistant message. Tool results update `items` in place.
+/// Items for one user/assistant message (lean mode: user prompts and final AI
+/// text responses only; thinking and intermediate tool activity are omitted).
 pub fn apply_message(items: &mut Vec<Value>, record_id: &str, role: &str, content: &Value) {
     if role == "user" {
         if let Some(text) = user_text(content) {
@@ -218,33 +203,12 @@ pub fn apply_message(items: &mut Vec<Value>, record_id: &str, role: &str, conten
             if !text.is_empty() { parts.push(json!({"type":"text","text":clip(&text,MAX_TEXT)})); }
             parts.extend(super::message::history_images(content));
             items.push(json!({"type":"userMessage","id":record_id,"content":parts}));
-            return;
-        }
-    }
-    let Some(blocks) = content.as_array() else {
-        if let Some(text) = content.as_str() {
-            items.push(json!({"type":"agentMessage","id":record_id,"text":clip(text,MAX_TEXT)}));
         }
         return;
-    };
-    for (index, block) in blocks.iter().enumerate() {
-        let id = format!("{record_id}:{index}");
-        match block["type"].as_str() {
-            Some("text") if role == "assistant" => {
-                items.push(json!({"type":"agentMessage","id":id,"text":clip(block["text"].as_str().unwrap_or(""),MAX_TEXT)}))
-            }
-            Some("thinking") if block["thinking"].as_str().is_some_and(|t| !t.trim().is_empty()) => {
-                items.push(json!({"type":"reasoning","id":id,"summary":[clip(block["thinking"].as_str().unwrap_or(""),1500)]}))
-            }
-            Some("tool_use") => items.push(tool_item(block)),
-            Some("tool_result") => {
-                let target = block["tool_use_id"].as_str().unwrap_or("");
-                if let Some(item) = items.iter_mut().rev().find(|i| i["id"] == target) {
-                    item["status"] = json!(if block["is_error"] == true { "failed" } else { "completed" });
-                    item["aggregatedOutput"] = json!(result_text(block));
-                }
-            }
-            _ => {}
+    }
+    if role == "assistant" {
+        if let Some(text) = assistant_text(content) {
+            items.push(json!({"type":"agentMessage","id":record_id,"text":text}));
         }
     }
 }
@@ -269,15 +233,24 @@ pub struct Projection {
     pub total_turns: usize,
 }
 
+fn flush_turn(turn: &mut Value, user_items: &mut Vec<Value>, last_agent: &mut Option<Value>) {
+    let mut items = std::mem::take(user_items);
+    if let Some(agent) = last_agent.take() {
+        items.push(agent);
+    }
+    turn["items"] = Value::Array(items);
+}
+
 pub fn project(records: &[Value], limit: usize, running_turn: Option<&str>, desktop_busy: bool) -> Projection {
     let mut turns: Vec<Value> = Vec::new();
-    let mut items: Vec<Value> = Vec::new();
+    let mut user_items: Vec<Value> = Vec::new();
+    let mut last_agent: Option<Value> = None;
     let mut preview = String::new();
     for record in active_chain(records) {
         if record["type"] == "attachment" {
             // A phone message that joined a running turn.
             if !turns.is_empty() {
-                if let Some(item) = peer_item(record) { items.push(item); }
+                if let Some(item) = peer_item(record) { user_items.push(item); }
             }
             continue;
         }
@@ -287,7 +260,7 @@ pub fn project(records: &[Value], limit: usize, running_turn: Option<&str>, desk
         let id = record["uuid"].as_str().unwrap_or("");
         if starts_turn(record) {
             if let Some(turn) = turns.last_mut() {
-                turn["items"] = Value::Array(std::mem::take(&mut items));
+                flush_turn(turn, &mut user_items, &mut last_agent);
             }
             if preview.is_empty() {
                 preview = truncate(&sent_text(record).unwrap_or_default(), 160);
@@ -298,18 +271,22 @@ pub fn project(records: &[Value], limit: usize, running_turn: Option<&str>, desk
             continue;
         }
         let role = record["message"]["role"].as_str().unwrap_or(record["type"].as_str().unwrap_or(""));
-        // Only tool results ride on user records that do not start a turn.
-        if role == "user" && !starts_turn(record) && !record["message"]["content"].as_array().is_some_and(|b| b.iter().any(|b| b["type"] == "tool_result")) {
-            continue;
-        }
-        match peer_item(record) {
-            Some(item) => items.push(item),
-            None => apply_message(&mut items, id, role, &record["message"]["content"]),
+        if role == "user" {
+            if starts_turn(record) {
+                match peer_item(record) {
+                    Some(item) => user_items.push(item),
+                    None => apply_message(&mut user_items, id, role, &record["message"]["content"]),
+                }
+            }
+        } else if role == "assistant" {
+            if let Some(text) = assistant_text(&record["message"]["content"]) {
+                last_agent = Some(json!({"type":"agentMessage","id":id,"text":text}));
+            }
         }
         turns.last_mut().unwrap()["completedAt"] = json!(seconds(&record["timestamp"]));
     }
     if let Some(turn) = turns.last_mut() {
-        turn["items"] = Value::Array(items);
+        flush_turn(turn, &mut user_items, &mut last_agent);
         if running_turn.is_some() || desktop_busy {
             turn["status"] = json!("inProgress");
         }
