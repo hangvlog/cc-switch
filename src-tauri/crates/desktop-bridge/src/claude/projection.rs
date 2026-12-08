@@ -2,7 +2,7 @@
 //! Only user and assistant content leaves this module: other record types
 //! carry the system prompt, attachments and cost state.
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::Path};
+use std::{borrow::Cow, collections::HashMap, path::Path};
 
 const MAX_TEXT: usize = 8000;
 
@@ -124,37 +124,48 @@ const PEER_FOOTER: &str = "\n\nThis came from another Claude session";
 /// What you typed on the phone, delivered through the desktop session's inbox:
 /// a turn-starting `user` record (wrapped in the CLI's peer notice) or a
 /// `queued_command` attachment when it joined a running turn.
-fn peer_record(record: &Value) -> Option<(&Value, &str)> {
+fn peer_record(record: &Value) -> Option<(&Value, Cow<'_, str>)> {
     let (origin, text) = match record["type"].as_str() {
         Some("user") => (&record["origin"], record["message"]["content"].as_str()?),
         Some("attachment") if record["attachment"]["type"] == "queued_command" => (&record["attachment"]["origin"], record["attachment"]["prompt"].as_str()?),
         _ => return None,
     };
-    if origin["kind"] != "peer" || origin["from"].as_str() != Some(super::inbox::FROM) {
+    if origin["kind"] != "peer" || !super::inbox::is_clawkit_from(origin["from"].as_str()) {
         return None;
     }
     let body = match text.strip_prefix(PEER_HEADER).and_then(|rest| rest.split_once('\n')) {
         Some((_, rest)) => rest.rsplit_once(PEER_FOOTER).map_or(rest, |(head, _)| head),
         None => text,
     };
-    let body = body.trim_end();
-    (!body.is_empty()).then_some((origin, body))
+    let unwrapped = super::inbox::unwrap_envelope(body.trim_end());
+    let trimmed_len = unwrapped.trim_end().len();
+    if trimmed_len == 0 {
+        return None;
+    }
+    let body = match unwrapped {
+        Cow::Borrowed(s) => Cow::Borrowed(&s[..trimmed_len]),
+        Cow::Owned(mut s) => {
+            s.truncate(trimmed_len);
+            Cow::Owned(s)
+        }
+    };
+    Some((origin, body))
 }
 
-pub(super) fn legacy_peer_request_id(record: &Value) -> Option<&str> {
+pub(super) fn legacy_peer_request_id(record: &Value) -> Option<String> {
     let (_, body) = peer_record(record)?;
-    super::message::peer_parts(body).2
+    super::message::peer_parts(&body).2.map(String::from)
 }
 
 fn phone_text(record: &Value) -> Option<String> {
     let (_, body) = peer_record(record)?;
-    let (text, ids, _) = super::message::peer_parts(body);
+    let (text, ids, _) = super::message::peer_parts(&body);
     Some(if text.trim().is_empty() && !ids.is_empty() { "图片".into() } else { text.trim().into() })
 }
 
 fn peer_item(record: &Value) -> Option<Value> {
     let (origin, body) = peer_record(record)?;
-    let (text, images, legacy_client) = super::message::peer_parts(body);
+    let (text, images, legacy_client) = super::message::peer_parts(&body);
     let client = origin["msg_id"].as_str().filter(|v| super::index::is_uuid(v)).or(legacy_client);
     let mut content = Vec::new();
     if !text.trim().is_empty() { content.push(json!({"type":"text","text":clip(text.trim(), MAX_TEXT)})); }

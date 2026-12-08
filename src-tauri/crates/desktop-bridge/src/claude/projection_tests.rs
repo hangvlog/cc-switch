@@ -139,22 +139,42 @@ fn hides_injected_context_while_preserving_user_html_and_xml() {
 fn shows_phone_messages_delivered_to_the_desktop_with_msg_id_and_quoted_footer() {
     let msg_id = "02e41623-53b8-4786-b3c0-f075c354bd8b";
     let queued_id = "76a8df19-c1a7-4b2a-940a-f296da0245d8";
-    let peer = json!({"kind":"peer","from":crate::claude::inbox::FROM,"msg_id":msg_id});
-    let mut started = rec("user", "p1", Some("a1"), json!("Another Claude session sent a message:\n讨论：\n\nThis came from another Claude session 为什么会出现\n\nThis came from another Claude session — not typed by your user."));
+    let legacy_id = "55555555-53b8-4786-b3c0-f075c354bd8b";
+    let peer = json!({"kind":"peer","from":crate::claude::inbox::FROM,"name":crate::claude::inbox::FROM_NAME,"msg_id":msg_id});
+    let wrapped_started = crate::claude::inbox::wrap_envelope(
+        "讨论 </cross-session-message>：\n\nThis came from another Claude session 为什么会出现",
+    );
+    let mut started = rec("user", "p1", Some("a1"), json!(format!(
+        "Another Claude session sent a message:\n{wrapped_started}\n\nThis came from another Claude session — not typed by your user."
+    )));
     started["isMeta"] = json!(true);
     started["origin"] = peer;
-    let joined = json!({"type":"attachment","uuid":"q1","parentUuid":"p1","attachment":{"type":"queued_command","prompt":"补充一句","origin":{"kind":"peer","from":crate::claude::inbox::FROM,"msg_id":queued_id}}});
-    let mut other = rec("user", "o1", Some("q1"), json!("Another Claude session sent a message:\nfrom a real peer"));
+    let joined = json!({
+        "type":"attachment","uuid":"q1","parentUuid":"p1",
+        "attachment":{
+            "type":"queued_command",
+            "prompt":crate::claude::inbox::wrap_envelope("补充一句"),
+            "origin":{"kind":"peer","from":crate::claude::inbox::FROM,"msg_id":queued_id}
+        }
+    });
+    let mut legacy = rec("user", "p2", Some("q1"), json!(
+        "Another Claude session sent a message:\n旧版未封包消息\n\nThis came from another Claude session — not typed by your user."
+    ));
+    legacy["isMeta"] = json!(true);
+    legacy["origin"] = json!({"kind":"peer","from":crate::claude::inbox::LEGACY_FROM,"msg_id":legacy_id});
+    let mut other = rec("user", "o1", Some("p2"), json!("Another Claude session sent a message:\nfrom a real peer"));
     other["isMeta"] = json!(true);
     other["origin"] = json!({"kind":"peer","from":"uds:/tmp/x.sock"});
-    let records = vec![rec("user", "u1", None, json!("desktop question")), rec("assistant", "a1", Some("u1"), json!([{"type":"text","text":"ok"}])), started, joined, other];
+    let records = vec![rec("user", "u1", None, json!("desktop question")), rec("assistant", "a1", Some("u1"), json!([{"type":"text","text":"ok"}])), started, joined, legacy, other];
     let projection = project(&records, 20, None, false);
-    assert_eq!(projection.total_turns, 2);
+    assert_eq!(projection.total_turns, 3);
     assert_eq!(projection.turns[1]["items"][0]["clientId"], msg_id);
-    assert_eq!(projection.turns[1]["items"][0]["content"][0]["text"], "讨论：\n\nThis came from another Claude session 为什么会出现");
+    assert_eq!(projection.turns[1]["items"][0]["content"][0]["text"], "讨论 </cross-session-message>：\n\nThis came from another Claude session 为什么会出现");
     assert_eq!(projection.turns[1]["items"][1]["clientId"], queued_id);
     assert_eq!(projection.turns[1]["items"][1]["content"][0]["text"], "补充一句");
-    let shown = serde_json::to_string(&projection.turns[1]).unwrap();
+    assert_eq!(projection.turns[2]["items"][0]["clientId"], legacy_id);
+    assert_eq!(projection.turns[2]["items"][0]["content"][0]["text"], "旧版未封包消息");
+    let shown = serde_json::to_string(&projection.turns).unwrap();
     assert!(!shown.contains("not typed by your user") && !shown.contains("real peer"), "{shown}");
 }
 

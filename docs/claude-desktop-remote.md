@@ -98,7 +98,7 @@ session (3.19.83):
 - The process's registry record (`~/.claude/sessions/<pid>.json`) names its
   cross-session inbox, `messagingSocketPath`; `<pid>.<sha256>.key` holds the
   `peerToken`. The bridge connects, sends `{"type":"auth","token":…}` and
-  `{"type":"user","from":"ClawKit 手机","uuid":<requestId>,"msg_id":<requestId>,"message":{"role":"user","content":…}}`.
+  `{"type":"user","from":"clawkit-mobile","uuid":<requestId>,"msg_id":<requestId>,"message":{"role":"user","content":"<cross-session-message from=\"clawkit-mobile\" from-name=\"ClawKit 手机\">\n…\n</cross-session-message>"}}`.
 - Idle: the process starts a turn with a `user` record (`isMeta`,
   `origin: {kind:"peer", from}`) whose content is wrapped in the CLI's peer
   notice; the model treats it as a teammate's request within the session's own
@@ -175,3 +175,8 @@ Claude 可以在写入工具结果后继续保留等待中的手机审批 hook�
 - **流式读取与精简投影**：移除 `64 MiB` 单文件上限，改为逐行流式解析并即时丢弃 `api-request-blob`、`tool_result` 正文、思考块及原始图片 base64（仅保留 SHA-256 图片 ID），支持 75 MiB–300+ MiB 超长会话在低内存下毫秒级打开；每轮对话仅保留用户发送的消息（含图片和运行中追加消息）与该轮最后一条非空 AI 回复，彻底忽略思考过程、工具调用与中间进度播报。`approval_history` 同步改为流式读取。
 - **侧边栏项目分组归属**：`claude/thread/list` 过滤 `scratch-workspaces` 与 `.claude/worktrees` 等临时目录，并为每个手动分组补充解析后的真实工作目录（`cwd` / `cwds`）；`claude/thread/create` 支持透传 `groupId`（省略 `cwd` 时自动按分组目录解析），在 macOS 导入新会话并切换 Bypass 后，自动通过辅助功能将新会话移入目标侧边栏分组并核验 `claude_desktop_config.json` 持久化，再恢复用户原桌面窗口与焦点。
 - **创建前辅助功能预检与图片格式兼容**：macOS 在执行 `/rename` 初始化和 `claude://resume` 导入之前先校验 `AXIsProcessTrusted()`、账户 Bypass 启用状态与 `crossSessionInbound` 策略，避免因缺少辅助功能授权留下仅含 `/rename` 的空壳孤儿会话；图片校验放宽含尾部元数据的 JPEG 并新增 WebP（`image/webp`）支持。
+
+### 活跃桌面会话 `<cross-session-message>` 规范封包修复（3.20.24）
+
+Claude Code CLI（如 `2.1.335`）对所有经本地 UDS 收件箱投递的消息统一包裹 `Another Claude session sent a message:\n...\n\nThis came from another Claude session — not typed by your user, ...` 尾注；Claude Desktop 渲染器（`ion-dist.asar`）仅在正文以 `</cross-session-message>`、`</teammate-message>` 或 `</agent-message>` 结尾且属性合法时剥离该英文尾注。此前桥接直接发送纯文本且 `from` 含中文与空格（`"ClawKit 手机"`），导致 Claude Desktop 将整段英文安全提示拼在用户原文下方展示。现改为规范封包：`from` 使用 ASCII 地址 `"clawkit-mobile"`，正文使用 `<cross-session-message from="clawkit-mobile" from-name="ClawKit 手机">\n…\n</cross-session-message>` 并按 CLI 规则转义正文内同名标签，使 Claude CLI 正确提取结构化 `origin.name` / `origin.body`、Claude Desktop 剥离英文尾注仅显示原文与发送方标题；手机侧投影同步兼容新封包与历史 `"ClawKit 手机"` 记录。
+

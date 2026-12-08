@@ -5,10 +5,102 @@
 //! open session without a second writer forking the transcript.
 use super::index::{Live, Paths};
 use serde_json::{json, Value};
-use std::{fs, path::Path, time::Duration};
+use std::{borrow::Cow, fs, path::Path, time::Duration};
 
-/// Shown as the sender in the transcript; `projection` recognises it.
-pub const FROM: &str = "ClawKit 手机";
+/// Canonical peer address matching Claude Code's `<cross-session-message from="…">`
+/// allowlist (`[A-Za-z0-9%:_/.\-]`) so Claude CLI records structured `origin.name`
+/// and `origin.body`, and Claude Desktop strips the peer warning footer.
+pub const FROM: &str = "clawkit-mobile";
+/// Human-readable sender label displayed in Claude Desktop's peer header.
+pub const FROM_NAME: &str = "ClawKit 手机";
+/// Pre-3.20.24 `origin.from` value kept for reading older transcripts.
+pub const LEGACY_FROM: &str = "ClawKit 手机";
+
+const ENVELOPE_TAG: &str = "cross-session-message";
+const ENVELOPE_OPEN_PREFIX: &str = "<cross-session-message ";
+const ENVELOPE_CLOSE_SUFFIX: &str = "\n</cross-session-message>";
+
+pub fn is_clawkit_from(from: Option<&str>) -> bool {
+    matches!(from, Some(FROM | LEGACY_FROM))
+}
+
+fn is_cross_session_tag_start(rest: &str) -> bool {
+    let after_slash = rest.strip_prefix('/').unwrap_or(rest);
+    if after_slash.len() < ENVELOPE_TAG.len()
+        || !after_slash.is_char_boundary(ENVELOPE_TAG.len())
+        || !after_slash[..ENVELOPE_TAG.len()].eq_ignore_ascii_case(ENVELOPE_TAG)
+    {
+        return false;
+    }
+    match after_slash[ENVELOPE_TAG.len()..].chars().next() {
+        None => true,
+        Some(c) => c.is_whitespace() || c == '/' || c == '>',
+    }
+}
+
+/// Escape literal `<cross-session-message>` / `</cross-session-message>` tags inside
+/// user text with the same `<\` convention Claude CLI's envelope parser enforces.
+fn escape_cross_session_tag(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (i, _) in text.match_indices('<') {
+        if is_cross_session_tag_start(&text[i + 1..]) {
+            out.push_str(&text[last..i]);
+            out.push_str("<\\");
+            last = i + 1;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+fn unescape_cross_session_tag(text: &str) -> Cow<'_, str> {
+    if !text.contains("<\\") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (i, _) in text.match_indices("<\\") {
+        if is_cross_session_tag_start(&text[i + 2..]) {
+            out.push_str(&text[last..i]);
+            out.push('<');
+            last = i + 2;
+        }
+    }
+    if last == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[last..]);
+    Cow::Owned(out)
+}
+
+/// Wrap peer text in Claude Code's canonical `<cross-session-message>` envelope so
+/// Claude Desktop strips the CLI peer disclaimer instead of rendering it below the
+/// user's message.
+pub fn wrap_envelope(text: &str) -> String {
+    format!(
+        "<{ENVELOPE_TAG} from=\"{FROM}\" from-name=\"{FROM_NAME}\">\n{}\n</{ENVELOPE_TAG}>",
+        escape_cross_session_tag(text)
+    )
+}
+
+/// Strip ClawKit's `<cross-session-message>` envelope when projecting transcripts
+/// back to the phone; older unwrapped transcripts pass through unchanged.
+pub fn unwrap_envelope(text: &str) -> Cow<'_, str> {
+    let Some(rest) = text.strip_prefix(ENVELOPE_OPEN_PREFIX) else {
+        return Cow::Borrowed(text);
+    };
+    let Some(without_close) = rest.strip_suffix(ENVELOPE_CLOSE_SUFFIX) else {
+        return Cow::Borrowed(text);
+    };
+    let Some((attrs, body)) = without_close.split_once(">\n") else {
+        return Cow::Borrowed(text);
+    };
+    if attrs.contains('\n') || !attrs.contains(&format!("from=\"{FROM}\"")) {
+        return Cow::Borrowed(text);
+    }
+    unescape_cross_session_tag(body)
+}
 
 /// `<pid>.<64 hex>.key` holds the `peerToken` other local processes present.
 fn peer_token(paths: &Paths, pid: i64) -> Option<String> {
@@ -25,10 +117,10 @@ fn peer_token(paths: &Paths, pid: i64) -> Option<String> {
 }
 
 /// Send `msg_id` alongside `uuid` so Claude Code records the request UUID in
-/// `origin.msg_id` without modifying the user's message text; `uuid` remains
-/// for older builds and `--messaging-socket-path` hosts.
+/// `origin.msg_id`, and wrap the payload in `<cross-session-message>` so Claude
+/// Desktop recognises the structured peer frame and hides the CLI warning footer.
 pub fn message_line(request_id: &str, text: &str) -> String {
-    json!({"type":"user","from":FROM,"uuid":request_id,"msg_id":request_id,"message":{"role":"user","content":text}}).to_string()
+    json!({"type":"user","from":FROM,"uuid":request_id,"msg_id":request_id,"message":{"role":"user","content":wrap_envelope(text)}}).to_string()
 }
 
 #[cfg(unix)]
@@ -74,8 +166,8 @@ fn record_matches_request(record: &Value, request_id: &str) -> bool {
                 return true;
             }
             record["origin"]["kind"] == "peer"
-                && record["origin"]["from"].as_str() == Some(FROM)
-                && super::projection::legacy_peer_request_id(record) == Some(request_id)
+                && is_clawkit_from(record["origin"]["from"].as_str())
+                && super::projection::legacy_peer_request_id(record).as_deref() == Some(request_id)
         }
         Some("attachment") if record["attachment"]["type"] == "queued_command" => {
             let att = &record["attachment"];
@@ -85,8 +177,8 @@ fn record_matches_request(record: &Value, request_id: &str) -> bool {
                 return true;
             }
             att["origin"]["kind"] == "peer"
-                && att["origin"]["from"].as_str() == Some(FROM)
-                && super::projection::legacy_peer_request_id(record) == Some(request_id)
+                && is_clawkit_from(att["origin"]["from"].as_str())
+                && super::projection::legacy_peer_request_id(record).as_deref() == Some(request_id)
         }
         _ => false,
     }
@@ -198,13 +290,37 @@ mod tests {
         let id_noise = "11111111-2222-4333-8444-555555555555";
         fs::write(&path, [
             json!({"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":format!("mentioned [ClawKit:{id_noise}]")}]}}),
-            json!({"type":"user","uuid":"minted-1","origin":{"kind":"peer","from":FROM,"msg_id":id_user},"message":{"role":"user","content":"Another Claude session sent a message:\n纯原文\n\nThis came from another Claude session — ..."}}),
-            json!({"type":"attachment","uuid":"att-1","attachment":{"type":"queued_command","source_uuid":"minted-2","prompt":"插话","origin":{"kind":"peer","from":FROM,"msg_id":id_queued}}}),
-            json!({"type":"user","uuid":"minted-3","origin":{"kind":"peer","from":FROM},"message":{"role":"user","content":format!("Another Claude session sent a message:\n旧消息\n[ClawKit:{id_legacy}]\n\nThis came from another Claude session — ...")}}),
+            json!({"type":"user","uuid":"minted-1","origin":{"kind":"peer","from":FROM,"msg_id":id_user},"message":{"role":"user","content":format!("Another Claude session sent a message:\n{}\n\nThis came from another Claude session — ...", wrap_envelope("纯原文"))}}),
+            json!({"type":"attachment","uuid":"att-1","attachment":{"type":"queued_command","source_uuid":"minted-2","prompt":wrap_envelope("插话"),"origin":{"kind":"peer","from":FROM,"msg_id":id_queued}}}),
+            json!({"type":"user","uuid":"minted-3","origin":{"kind":"peer","from":LEGACY_FROM},"message":{"role":"user","content":format!("Another Claude session sent a message:\n旧消息\n[ClawKit:{id_legacy}]\n\nThis came from another Claude session — ...")}}),
         ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
         assert!(recorded(&path, id_user));
         assert!(recorded(&path, id_queued));
         assert!(recorded(&path, id_legacy));
         assert!(!recorded(&path, id_noise));
+    }
+
+    #[test]
+    fn envelope_wraps_escapes_and_round_trips_nested_tags() {
+        let plain = "为什么你前面说的tokenizer一致，但是文件路径不一致呢？";
+        let wrapped = wrap_envelope(plain);
+        assert_eq!(
+            wrapped,
+            format!("<cross-session-message from=\"{FROM}\" from-name=\"{FROM_NAME}\">\n{plain}\n</cross-session-message>")
+        );
+        assert_eq!(unwrap_envelope(&wrapped), plain);
+
+        let nested = "引用 </cross-session-message> 与 <CROSS-SESSION-MESSAGE from=\"x\"> 和 <cross-session-message-extra>";
+        let wrapped_nested = wrap_envelope(nested);
+        assert!(wrapped_nested.contains("<\\/cross-session-message>"));
+        assert!(wrapped_nested.contains("<\\CROSS-SESSION-MESSAGE from=\"x\">"));
+        assert!(wrapped_nested.contains("<cross-session-message-extra>"));
+        assert_eq!(unwrap_envelope(&wrapped_nested), nested);
+
+        assert_eq!(unwrap_envelope("旧格式未封包消息"), "旧格式未封包消息");
+        assert_eq!(
+            unwrap_envelope("<cross-session-message from=\"other\">\n保留\n</cross-session-message>"),
+            "<cross-session-message from=\"other\">\n保留\n</cross-session-message>"
+        );
     }
 }

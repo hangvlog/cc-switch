@@ -225,7 +225,11 @@ fn delivers_to_the_process_the_desktop_runs() {
     let (lines, listener) = inbox.join().unwrap();
     assert_eq!(lines[0], json!({"type":"auth","token":"0123456789abcdef0123456789abcdef"}));
     assert_eq!((lines[1]["from"].as_str(), lines[1]["uuid"].as_str(), lines[1]["msg_id"].as_str()), (Some(inbox::FROM), Some(request.as_str()), Some(request.as_str())));
-    assert_eq!(lines[1]["message"]["content"], "从手机发到电脑", "plain user text must not carry a [ClawKit:] suffix");
+    assert_eq!(
+        lines[1]["message"]["content"],
+        inbox::wrap_envelope("从手机发到电脑"),
+        "UDS inbox payload must use canonical <cross-session-message> framing without [ClawKit:] suffix"
+    );
     assert_eq!((receipt["deliveredTo"].as_str(), receipt["recorded"].as_bool()), (Some("desktop"), Some(true)));
     assert_eq!(f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":request,"text":"从手机发到电脑"})).unwrap(), receipt);
     // Simulate a remote-service restart: clearing in-memory receipts must still avoid duplicate delivery.
