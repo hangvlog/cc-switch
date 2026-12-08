@@ -8,6 +8,7 @@ const IMAGES: &str = "\n\nClawKit 手机图片，请使用 Read 查看原图：\
 
 pub(super) struct Message {
     pub text: String,
+    image_ids: Vec<String>,
     images: Vec<(PathBuf, Vec<u8>, &'static str)>,
 }
 
@@ -19,7 +20,11 @@ impl Message {
         if ids.is_empty() && text.is_empty() { return Err("请输入消息或选择图片".into()); }
         if text.len() > super::MAX_MESSAGE || ids.len() > 4 { return Err("消息过长或图片超过 4 张".into()); }
         let images = ids.iter().map(|id| store.claude_image(id)).collect::<Result<_, _>>()?;
-        Ok(Self { text: text.into(), images })
+        Ok(Self { text: text.into(), image_ids: ids, images })
+    }
+
+    pub fn image_ids(&self) -> Vec<String> {
+        self.image_ids.clone()
     }
 
     pub fn content(&self) -> Value {
@@ -105,7 +110,7 @@ mod tests {
 
     #[test]
     fn peer_text_leaves_plain_user_message_verbatim() {
-        let msg = Message { text: "所以现在是全部完成了吗？".into(), images: vec![] };
+        let msg = Message { text: "所以现在是全部完成了吗？".into(), image_ids: vec![], images: vec![] };
         assert_eq!(msg.peer_text().unwrap(), "所以现在是全部完成了吗？");
     }
 

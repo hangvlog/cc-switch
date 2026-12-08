@@ -123,7 +123,7 @@ impl Claude {
 
     pub fn capability(&self) -> Value {
         match self.readiness() {
-            Ok(models) => json!({"available":true,"imageAttachments":true,"clientMessageId":true,"protocolVersion":1,"models":models}),
+            Ok(models) => json!({"available":true,"imageAttachments":true,"clientMessageId":true,"messageQueue":true,"protocolVersion":1,"models":models}),
             Err(reason) => json!({"available":false,"protocolVersion":1,"reason":reason}),
         }
     }
@@ -136,6 +136,10 @@ impl Claude {
             "claude/thread/read" => self.read(params),
             "claude/thread/create" => self.create(params),
             "claude/turn/start" => self.start(params),
+            "claude/queue/cancel" => {
+                let session = index::resolve(&self.paths, params["threadId"].as_str().unwrap_or(""))?;
+                self.turns.cancel_queued(&self.events, &session.cli_id, request_id(params)?)
+            }
             "claude/turn/interrupt" => {
                 let session = index::resolve(&self.paths, params["threadId"].as_str().unwrap_or(""))?;
                 self.turns.interrupt(&session.cli_id)
@@ -161,8 +165,12 @@ impl Claude {
         let blocked = desktop.and_then(|_| inbox::blocked_reason(inbox::inbound(&self.paths, &session.cwd, session.permission_mode.as_deref())));
         let desktop = desktop.filter(|_| blocked.is_none());
         let desktop_busy = desktop.is_some_and(|l| l.status == "busy");
+        let mut approvals = running.as_ref().map(|r| r.approvals()).unwrap_or_default();
+        #[cfg(unix)]
+        if desktop.is_some() && running.is_none() { approvals.extend(native_approval::pending(&native_approval::database(&self.paths), session, _records)); }
+        let blocking_approval = !approvals.is_empty();
         let (can_send, reason) = if running.is_some() {
-            (false, Some("正在执行，可等待完成或停止"))
+            if blocking_approval { (false, Some("正在等待审批或回答")) } else { (true, None) }
         } else if let Some(reason) = blocked {
             (false, Some(reason))
         } else if desktop.is_some() {
@@ -174,12 +182,10 @@ impl Claude {
         } else {
             (true, None)
         };
-        let mut approvals=running.as_ref().map(|r|r.approvals()).unwrap_or_default();
-        #[cfg(unix)]
-        if desktop.is_some() && running.is_none(){approvals.extend(native_approval::pending(&native_approval::database(&self.paths), session, _records));}
-        let waiting=session.waiting || desktop.is_some_and(|l|l.status=="waiting");
+        let can_queue = running.is_some() && !blocking_approval;
+        let waiting = session.waiting || desktop.is_some_and(|l| l.status == "waiting");
         let status = if running.is_some() || desktop_busy { "running" } else if desktop.is_some() { "desktop-live" } else if waiting { "running" } else if session.live.is_some() { "desktop-open" } else { "idle" };
-        let active_turn = running.as_ref().map(|r| r.turn_id.clone()).or_else(|| desktop_busy.then(|| format!("desktop:{}", session.live.as_ref().map_or(0, |l| l.pid))));
+        let active_turn = running.as_ref().map(|r| r.active_turn_id()).or_else(|| desktop_busy.then(|| format!("desktop:{}", session.live.as_ref().map_or(0, |l| l.pid))));
         json!({
             "id":session.id,"engine":"claude","cliSessionId":session.cli_id,
             "name":(!session.title.is_empty()).then_some(&session.title),"preview":"","cwd":session.cwd,
@@ -191,8 +197,10 @@ impl Claude {
                 "status":status,
                 "live":session.live.as_ref().map(|l| json!({"pid":l.pid,"status":l.status})),
                 "canSend":can_send,"reason":reason,"canInterrupt":running.is_some(),
-                // A turn the desktop is running accepts messages mid-turn, like typing into it.
-                "canSteer":desktop_busy,
+                // Both busy desktop sessions and bridge-run sessions accept follow-up messages while running.
+                "canSteer":desktop_busy || can_queue,
+                "canQueue":can_queue,
+                "queuedCount":running.as_ref().map(|r| r.queued_len()).unwrap_or(0),
                 "deliversToDesktop":desktop.is_some(),
                 "activeTurnId":active_turn,
                 "approvals":approvals,
@@ -245,17 +253,41 @@ impl Claude {
     fn read(&self, params: &Value) -> Result<Value, String> {
         let session = index::resolve(&self.paths, params["threadId"].as_str().unwrap_or(""))?;
         let limit = params["limit"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
-        let running = self.turns.running(&session.cli_id).map(|r| r.turn_id.clone());
+        let running = self.turns.running(&session.cli_id);
+        let running_turn_id = running.as_ref().map(|r| r.active_turn_id());
         let desktop_busy = running.is_none()
             && session.live.as_ref().is_some_and(|l| cfg!(unix) && l.socket.is_some() && l.status == "busy");
-        let projection = match session.transcript.as_ref() {
+        let mut projection = match session.transcript.as_ref() {
             Some(path) => {
                 let records = projection::read_records(path)?;
-                projection::project(&records, limit, running.as_deref(), desktop_busy)
+                projection::project(&records, limit, running_turn_id.as_deref(), desktop_busy)
             }
             None if running.is_some() => projection::Projection { turns: vec![], preview: String::new(), total_turns: 0 },
             None => return Err("电脑上没有这个会话的记录".into()),
         };
+        if let Some(run) = running.as_ref() {
+            let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for turn in &projection.turns {
+                if let Some(id) = turn["id"].as_str() { known.insert(id.into()); }
+                for item in turn["items"].as_array().into_iter().flatten() {
+                    if let Some(id) = item["id"].as_str() { known.insert(id.into()); }
+                    if let Some(id) = item["clientId"].as_str() { known.insert(id.into()); }
+                }
+            }
+            for (idx, msg) in run.pending_messages().into_iter().enumerate() {
+                if known.contains(&msg.request_id) { continue; }
+                if projection.preview.is_empty() {
+                    projection.preview = projection::truncate(if msg.text.is_empty() { "图片" } else { &msg.text }, 160);
+                }
+                projection.turns.push(json!({
+                    "id": msg.request_id,
+                    "status": if idx == 0 { "inProgress" } else { "queued" },
+                    "items": [msg.user_item()],
+                    "startedAt": msg.created_at / 1000,
+                }));
+                projection.total_turns += 1;
+            }
+        }
         let layout = sidebar::read(self.paths.app_data.as_deref());
         let mut thread = self.summary(&session, None);
         // After the desktop imports a phone-created session, keep the id the phone asked for.
@@ -284,11 +316,18 @@ impl Claude {
         }
         let message = message::Message::parse(params, &self.attachments)?;
         let session = index::resolve(&self.paths, params["threadId"].as_str().unwrap_or(""))?;
+        let queued_msg = runner::QueuedMessage {
+            request_id: id.into(),
+            text: message.text.clone(),
+            image_ids: message.image_ids(),
+            content: message.content(),
+            created_at: crate::now_ms(),
+        };
+        if let Some(receipt) = self.turns.enqueue(&self.events, &session.cli_id, queued_msg.clone())? {
+            return Ok(receipt);
+        }
         if session.transcript.is_none() {
             return Err("电脑上没有这个会话的记录".into());
-        }
-        if self.turns.running(&session.cli_id).is_some() {
-            return Err("正在执行，可等待完成或停止".into());
         }
         if let Some(live) = session.live.as_ref() {
             return self.deliver(&session, live, id, &message.peer_text()?);
@@ -297,7 +336,7 @@ impl Claude {
         let model = gateway.select_model(None, session.model.as_deref())?;
         let launch = self.launch(&gateway, &session.cwd, ["--resume", &session.cli_id], &model,
             session.permission_mode.as_deref(), session.cli_version.as_deref())?;
-        self.turns.start(&self.events, &session.cli_id, &session.id, id, &message.content(), launch, None)
+        self.turns.start(&self.events, &session.cli_id, &session.id, queued_msg, launch.clone(), launch, None)
     }
 
     /// Hand the message to the process the desktop runs for this session; it
@@ -319,7 +358,8 @@ impl Claude {
         }
         inbox::deliver(&self.paths, live, id, text)?;
         let mut recorded = false;
-        for _ in 0..20 {
+        let polls = if live.status == "busy" { 5 } else { 20 };
+        for _ in 0..polls {
             recorded = inbox::recorded(transcript, id);
             if recorded {
                 break;
@@ -385,9 +425,17 @@ impl Claude {
         // permission mode and target sidebar groupId, so creating a session on mobile
         // never steals focus, opens menus, or navigates the user's Claude Desktop window.
         let launch = self.launch(&gateway, cwd, ["--session-id", id], &model, None, None)?;
+        let resume_launch = self.launch(&gateway, cwd, ["--resume", id], &model, None, None)?;
         let title = projection::truncate(if message.text.is_empty() { "图片" } else { &message.text }, 60);
         index::remember(&self.paths, id, cwd, &model, &title, group_id)?;
-        let mut receipt = self.turns.start(&self.events, id, &thread_id, id, &message.content(), launch, None)?;
+        let queued_msg = runner::QueuedMessage {
+            request_id: id.into(),
+            text: message.text.clone(),
+            image_ids: message.image_ids(),
+            content: message.content(),
+            created_at: crate::now_ms(),
+        };
+        let mut receipt = self.turns.start(&self.events, id, &thread_id, queued_msg, launch, resume_launch, None)?;
         receipt["groupId"] = json!(group_id);
         self.turns.remember(id, &receipt);
         Ok(receipt)

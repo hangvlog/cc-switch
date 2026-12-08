@@ -138,7 +138,8 @@ storage directory and listed as `cli:<uuid>` until imported in the desktop app.
 | `claude/status` | — | `{available, reason?, models}` |
 | `claude/thread/list` | `limit`, `includeArchived` | `{data, total, projects, capability}` |
 | `claude/thread/read` | `threadId`, `limit` | `{thread}` with `turns` and `desktop.approvals` |
-| `claude/turn/start` | `threadId`, `requestId`, `text` | receipt, idempotent per `requestId` |
+| `claude/turn/start` | `threadId`, `requestId`, `text` | receipt, idempotent per `requestId`; queues follow-up when a bridge CLI turn is already running |
+| `claude/queue/cancel` | `threadId`, `requestId` | `{ok, cancelled, queued}` |
 | `claude/thread/create` | `cwd?`, `groupId?`, `requestId`, `text`, `images?`, `model?` | receipt with `threadId` and optional `groupId` |
 | `claude/turn/interrupt` | `threadId` | `{ok}` |
 | `claude/request/respond` | `threadId`, `requestId`, `decision`, `answers?` | `{ok}` |
@@ -179,4 +180,13 @@ Claude 可以在写入工具结果后继续保留等待中的手机审批 hook�
 ### 活跃桌面会话 `<cross-session-message>` 规范封包修复（3.20.24）
 
 Claude Code CLI（如 `2.1.335`）对所有经本地 UDS 收件箱投递的消息统一包裹 `Another Claude session sent a message:\n...\n\nThis came from another Claude session — not typed by your user, ...` 尾注；Claude Desktop 渲染器（`ion-dist.asar`）仅在正文以 `</cross-session-message>`、`</teammate-message>` 或 `</agent-message>` 结尾且属性合法时剥离该英文尾注。此前桥接直接发送纯文本且 `from` 含中文与空格（`"ClawKit 手机"`），导致 Claude Desktop 将整段英文安全提示拼在用户原文下方展示。现改为规范封包：`from` 使用 ASCII 地址 `"clawkit-mobile"`，正文使用 `<cross-session-message from="clawkit-mobile" from-name="ClawKit 手机">\n…\n</cross-session-message>` 并按 CLI 规则转义正文内同名标签，使 Claude CLI 正确提取结构化 `origin.name` / `origin.body`、Claude Desktop 剥离英文尾注仅显示原文与发送方标题；手机侧投影同步兼容新封包与历史 `"ClawKit 手机"` 记录。
+
+### 桥接运行会话的顺序消息队列与同进程续跑（3.20.25）
+
+此前由桥接托管执行的 Claude 会话（含手机新建的无界面 `cli:*` 会话及电脑未打开的 `local_*` 会话）在首条消息执行期间返回 `canSend: false`、`canSteer: false` 并拒绝后续 `claude/turn/start`，导致用户发出一条消息后无法连续追加下一条消息。现支持按会话 FIFO 消息队列：
+
+- 运行中且未处于阻塞审批/提问状态时，桥接返回 `canSend: true`、`canSteer: true`、`canQueue: true` 与 `queuedCount`；新的 `claude/turn/start` 请求（文本或图片）直接入队并按 `requestId` 幂等返回回执（`queued: true`），无需等待上一轮结束或升级手机端即可连续发送。
+- `claude/thread/read` 将尚未写入转录的在途消息及排队消息补入 `turns`（按 `requestId` 与转录自动去重），切换会话或重连不丢失展示；支持 `claude/queue/cancel` 取消尚未执行的排队消息，`claude/turn/interrupt` 停止当前轮次并清空待执行队列。
+- 上一轮收到 `result` 后，桥接直接向同一存活 Claude CLI 进程的 `stdin` 写入下一条 `user` 消息（约 120ms 衔接且保持完整 `parentUuid` 链路）；若原进程在收尾窗口退出或仅支持单轮，自动以 `--resume <cliSessionId>` 拉起后续进程继续执行；队列全部清空后关闭 `stdin` 使进程正常退出。
+
 

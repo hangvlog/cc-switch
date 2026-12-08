@@ -277,12 +277,19 @@ impl Claude {
         if changed != 1 {
             return Err("同一条消息正在发送".into());
         }
+        let queued_msg = super::runner::QueuedMessage {
+            request_id: id.into(),
+            text: msg.text.clone(),
+            image_ids: msg.image_ids(),
+            content: msg.content(),
+            created_at: crate::now_ms(),
+        };
         let started = self.turns.start(
             &self.events,
             &session.cli_id,
             &thread,
-            id,
-            &msg.content(),
+            queued_msg,
+            launch.clone(),
             launch,
             None,
         );

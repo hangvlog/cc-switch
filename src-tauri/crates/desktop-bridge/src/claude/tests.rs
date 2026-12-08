@@ -355,3 +355,159 @@ fn phone_launch_uses_the_desktop_users_bypass_for_old_and_new_sessions() {
     assert_eq!(launch_mode("--session-id", None), "bypassPermissions");
     assert_eq!(launch_mode("--resume", Some("acceptEdits")), "bypassPermissions");
 }
+
+#[test]
+fn queues_follow_up_messages_on_same_live_process_and_supports_cancel() {
+    let mut f = fixture();
+    let gate = f.root.path().join("release-turn-1");
+    let log = f.root.path().join("turns.log");
+    let cli = f.root.path().join("fake-claude-multi");
+    fs::write(&cli, format!(
+        r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+  n=$((n + 1))
+  printf '%s|%s|%s\n' "$$" "$n" "$line" >> '{}'
+  echo '{{"type":"system","subtype":"init","session_id":"S"}}'
+  if [ "$n" -eq 1 ]; then
+    while [ ! -f '{}' ]; do sleep 0.02; done
+  fi
+  echo "{{\"type\":\"assistant\",\"uuid\":\"a-$n\",\"parent_tool_use_id\":null,\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"REPLY_$n\"}}]}}}}"
+  echo '{{"type":"result","is_error":false,"duration_ms":5,"total_cost_usd":0,"result":"ok"}}'
+done
+"#,
+        log.display(), gate.display()
+    )).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    f.claude.paths.cli_override = Some(cli);
+
+    let events = f.claude.events();
+    let r1 = uuid::Uuid::new_v4().to_string();
+    let r2 = uuid::Uuid::new_v4().to_string();
+    let r3 = uuid::Uuid::new_v4().to_string();
+
+    f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":r1,"text":"first"})).unwrap();
+
+    // While turn 1 is running without an approval prompt, mobile must be allowed to send more messages.
+    let mid = f.claude.dispatch("claude/thread/read", &json!({"threadId":LOCAL_ID})).unwrap();
+    assert_eq!(mid["thread"]["desktop"]["status"], "running");
+    assert_eq!(mid["thread"]["desktop"]["canSend"], true);
+    assert_eq!(mid["thread"]["desktop"]["canSteer"], true);
+    assert_eq!(mid["thread"]["desktop"]["canQueue"], true);
+    assert!(mid["thread"]["desktop"]["reason"].is_null());
+
+    // Queue message 2 and message 3 while turn 1 is still running.
+    let q2 = f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":r2,"text":"second"})).unwrap();
+    assert_eq!(q2["accepted"], true);
+    assert_eq!(q2["queued"], true);
+    assert_eq!(q2["queuePosition"], 1);
+    assert_eq!(f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":r2,"text":"second"})).unwrap(), q2);
+
+    let q3 = f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":r3,"text":"third"})).unwrap();
+    assert_eq!(q3["queuePosition"], 2);
+
+    let queued_read = f.claude.dispatch("claude/thread/read", &json!({"threadId":LOCAL_ID})).unwrap();
+    assert_eq!(queued_read["thread"]["desktop"]["queuedCount"], 2);
+    let turns = queued_read["thread"]["turns"].as_array().unwrap();
+    assert!(turns.iter().any(|t| t["id"] == r2 && t["status"] == "queued" && t["items"][0]["content"][0]["text"] == "second"));
+    assert!(turns.iter().any(|t| t["id"] == r3 && t["status"] == "queued" && t["items"][0]["content"][0]["text"] == "third"));
+
+    // Cancel message 3 before turn 1 completes.
+    let cancel = f.claude.dispatch("claude/queue/cancel", &json!({"threadId":LOCAL_ID,"requestId":r3})).unwrap();
+    assert_eq!(cancel["cancelled"], true);
+    assert_eq!(cancel["queued"], 1);
+
+    // Release turn 1; turn 2 must execute sequentially inside the exact same CLI process.
+    fs::write(&gate, "go").unwrap();
+    let mut seen = Vec::new();
+    let done = wait_for(&events, &mut seen, "completed");
+    assert_eq!(done["params"]["status"], "completed");
+
+    let recorded = fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(lines.len(), 2, "expected turn 1 + turn 2 only, got: {recorded}");
+    let pid1 = lines[0].split('|').next().unwrap();
+    let pid2 = lines[1].split('|').next().unwrap();
+    assert_eq!(pid1, pid2, "follow-up message should reuse the live CLI process");
+    assert!(lines[0].contains(&r1));
+    assert!(lines[1].contains(&r2));
+    assert!(!recorded.contains(&r3));
+}
+
+#[test]
+fn headless_create_allows_immediate_queue_before_transcript_exists_and_falls_back_to_resume() {
+    let mut f = fixture();
+    let gate = f.root.path().join("release-create-turn-1");
+    let log = f.root.path().join("single-turn.log");
+    let cli = f.root.path().join("fake-claude-single-exit");
+    // Simulates a CLI that exits immediately after turn 1's result; turn 2 must respawn with --resume.
+    fs::write(&cli, format!(
+        r#"#!/bin/sh
+read line
+printf '%s|%s\n' "$*" "$line" >> '{}'
+echo '{{"type":"system","subtype":"init","session_id":"S"}}'
+case "$*" in
+  *--session-id*) while [ ! -f '{}' ]; do sleep 0.02; done ;;
+esac
+echo '{{"type":"assistant","uuid":"a1","parent_tool_use_id":null,"message":{{"role":"assistant","content":[{{"type":"text","text":"OK"}}]}}}}'
+echo '{{"type":"result","is_error":false,"duration_ms":5,"total_cost_usd":0,"result":"ok"}}'
+"#,
+        log.display(), gate.display()
+    )).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    f.claude.paths.cli_override = Some(cli);
+
+    let events = f.claude.events();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let r2 = uuid::Uuid::new_v4().to_string();
+    let receipt = f.claude.dispatch("claude/thread/create", &json!({"cwd":f.cwd,"requestId":sid,"text":"msg1"})).unwrap();
+    let tid = receipt["threadId"].as_str().unwrap().to_string();
+
+    // Immediately queue message 2 even though no .jsonl transcript exists on disk yet.
+    let q2 = f.claude.dispatch("claude/turn/start", &json!({"threadId":tid,"requestId":r2,"text":"msg2"})).unwrap();
+    assert_eq!(q2["accepted"], true);
+    assert_eq!(q2["queued"], true);
+
+    fs::write(&gate, "go").unwrap();
+    let mut seen = Vec::new();
+    let done = wait_for(&events, &mut seen, "completed");
+    assert_eq!(done["params"]["status"], "completed");
+
+    let recorded = fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(lines.len(), 2, "expected --session-id then --resume, got: {recorded}");
+    assert!(lines[0].contains("--session-id") && lines[0].contains(&sid));
+    assert!(lines[1].contains("--resume") && lines[1].contains(&sid) && lines[1].contains(&r2));
+}
+
+#[test]
+fn interrupt_clears_queued_follow_up_messages() {
+    let mut f = fixture();
+    let log = f.root.path().join("interrupt.log");
+    let cli = f.root.path().join("fake-claude-interrupt");
+    fs::write(&cli, format!(
+        r#"#!/bin/sh
+read first
+printf '%s\n' "$first" >> '{}'
+echo '{{"type":"system","subtype":"init","session_id":"S"}}'
+read ctrl
+echo '{{"type":"result","is_error":true,"duration_ms":5,"total_cost_usd":0,"result":"interrupted"}}'
+"#,
+        log.display()
+    )).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    f.claude.paths.cli_override = Some(cli);
+
+    let events = f.claude.events();
+    let r1 = uuid::Uuid::new_v4().to_string();
+    let r2 = uuid::Uuid::new_v4().to_string();
+    f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":r1,"text":"one"})).unwrap();
+    f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":r2,"text":"two"})).unwrap();
+    f.claude.dispatch("claude/turn/interrupt", &json!({"threadId":LOCAL_ID})).unwrap();
+
+    let mut seen = Vec::new();
+    let _done = wait_for(&events, &mut seen, "completed");
+    let recorded = fs::read_to_string(&log).unwrap();
+    assert!(recorded.contains(&r1));
+    assert!(!recorded.contains(&r2), "interrupt must clear pending queued messages: {recorded}");
+}
