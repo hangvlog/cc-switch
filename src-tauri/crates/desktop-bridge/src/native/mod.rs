@@ -43,6 +43,26 @@ pub fn read_events(home: &Path, params: Value) -> Result<Value, String> {
     request(home, "clawkit/events/read", params)
 }
 
+pub fn active_threads(home: &Path) -> Vec<(String, String, u64)> {
+    let Ok(value) = request(home, "clawkit/active-threads", json!({})) else {
+        return Vec::new();
+    };
+    value["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?.to_owned();
+            let status = row["status"].as_str()?;
+            if !matches!(status, "active" | "waiting") {
+                return None;
+            }
+            let ts = row["updatedAtMs"].as_u64().unwrap_or(0);
+            Some((id, status.to_owned(), ts))
+        })
+        .collect()
+}
+
 pub fn project_event_outputs(batch:&mut Value,storage:&Path)->Result<(),String> {
     let attachments=crate::attachments::Attachments::open(storage)?;
     output::project_batch(&attachments,batch);
@@ -93,7 +113,7 @@ fn allowed(method: &str, params: &Value) -> bool {
         return false;
     };
     let keys: &[&str] = match method {
-        "clawkit/status" | "clawkit/notifications/read" => &[],
+        "clawkit/status" | "clawkit/notifications/read" | "clawkit/active-threads" => &[],
         "clawkit/events/read" => &["engineInstanceId", "afterSeq"],
         "clawkit/request/respond" => &["engineInstanceId", "threadId", "serverRequestId", "decision", "answers", "content"],
         "turn/interrupt" => &["threadId", "turnId"],

@@ -189,4 +189,9 @@ Claude Code CLI（如 `2.1.335`）对所有经本地 UDS 收件箱投递的消�
 - `claude/thread/read` 将尚未写入转录的在途消息及排队消息补入 `turns`（按 `requestId` 与转录自动去重），切换会话或重连不丢失展示；支持 `claude/queue/cancel` 取消尚未执行的排队消息，`claude/turn/interrupt` 停止当前轮次并清空待执行队列。
 - 上一轮收到 `result` 后，桥接直接向同一存活 Claude CLI 进程的 `stdin` 写入下一条 `user` 消息（约 120ms 衔接且保持完整 `parentUuid` 链路）；若原进程在收尾窗口退出或仅支持单轮，自动以 `--resume <cliSessionId>` 拉起后续进程继续执行；队列全部清空后关闭 `stdin` 使进程正常退出。
 
+### 进行中与待处理会话置顶排序（3.20.26）
+
+- **Claude 会话列表**：`claude/thread/list` 在分页截断前按运行态优先级排序——等待审批/输入（`waiting`）→ 正在执行（`running` / `busy`）→ 其他会话，同类内按最新活跃时间倒序；活跃/等待中的进程同时计入进程 `updatedAt`，避免长工具调用期间排在较新已完成会话后面或掉出分页上限。
+- **Codex 原生引擎列表**：`engine.sock` 适配器在内存中跟踪 `turn/started`、`thread/status/changed`、`turn/completed` 与待处理审批/问答请求并暴露 `clawkit/active-threads`；`desktop/thread/list` 首页（`offset = 0`）将活跃/等待中的会话合并并置顶，同步写入最新运行态与观察时间戳。
+
 

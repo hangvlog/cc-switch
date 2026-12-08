@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 pub(crate) fn connection(home: &Path) -> Result<Connection, String> {
     let database = home.join("state_5.sqlite");
@@ -20,6 +20,21 @@ pub fn list(home: &Path, offset: usize) -> Result<Value, String> {
 }
 
 pub fn page(home: &Path, offset: usize, limit: usize, lightweight: bool) -> Result<Value, String> {
+    let active = if offset == 0 {
+        crate::native::active_threads(home)
+    } else {
+        Vec::new()
+    };
+    page_with_active(home, offset, limit, lightweight, &active)
+}
+
+fn page_with_active(
+    home: &Path,
+    offset: usize,
+    limit: usize,
+    lightweight: bool,
+    active: &[(String, String, u64)],
+) -> Result<Value, String> {
     let limit = limit.clamp(1, 50);
     let connection = connection(home)?;
     let mut columns = connection
@@ -56,15 +71,17 @@ pub fn page(home: &Path, offset: usize, limit: usize, lightweight: bool) -> Resu
     let transcript = if columns.iter().any(|c|c=="rollout_path") { "t.rollout_path" } else { "NULL" };
     let thread_source = if columns.iter().any(|c|c=="thread_source") { "t.thread_source" } else { "NULL" };
     let ordinary = if columns.iter().any(|c|c=="attached_thread_parent_id") {"AND t.attached_thread_parent_id IS NULL"} else {""};
+    let map_row = |row: &rusqlite::Row<'_>| Ok(json!({"id":row.get::<_,String>(0)?,
+        "preview":row.get::<_,String>(1)?,"cwd":row.get::<_,String>(2)?,"createdAt":row.get::<_,i64>(3)?,
+        "updatedAt":row.get::<_,f64>(4)?,"name":row.get::<_,Option<String>>(5)?,
+        "projectId":row.get::<_,Option<String>>(6)?,"isPinned":row.get::<_,bool>(7)?,
+        "pinnedPosition":row.get::<_,Option<i64>>(8)?,"threadSource":row.get::<_,Option<String>>(10)?,"_rollout":row.get::<_,Option<String>>(9)?,"turns":[],"desktop":{"source":"catalog","status":"unknown","canSend":false}}));
     let sql = format!("SELECT t.id,t.title,t.cwd,t.created_at,{activity},{extra},{transcript},{thread_source} FROM threads t WHERE t.archived=0 AND t.source NOT LIKE '%subAgent%' {ordinary} ORDER BY {activity} DESC,t.id LIMIT ?2 OFFSET ?1");
     let mut query = connection
         .prepare(&sql)
         .map_err(|_| "Codex 任务索引结构已变化")?;
-    let rows = query.query_map([offset as i64, (limit + 1) as i64],|row| Ok(json!({"id":row.get::<_,String>(0)?,
-        "preview":row.get::<_,String>(1)?,"cwd":row.get::<_,String>(2)?,"createdAt":row.get::<_,i64>(3)?,
-        "updatedAt":row.get::<_,f64>(4)?,"name":row.get::<_,Option<String>>(5)?,
-        "projectId":row.get::<_,Option<String>>(6)?,"isPinned":row.get::<_,bool>(7)?,
-        "pinnedPosition":row.get::<_,Option<i64>>(8)?,"threadSource":row.get::<_,Option<String>>(10)?,"_rollout":row.get::<_,Option<String>>(9)?,"turns":[],"desktop":{"source":"catalog","status":"unknown","canSend":false}})))
+    let rows = query
+        .query_map([offset as i64, (limit + 1) as i64], map_row)
         .map_err(|e| e.to_string())?;
     let mut data = rows
         .collect::<Result<Vec<_>, _>>()
@@ -75,6 +92,59 @@ pub fn page(home: &Path, offset: usize, limit: usize, lightweight: bool) -> Resu
     } else {
         None
     };
+    if offset == 0 && !active.is_empty() {
+        let active_map: HashMap<&str, (&str, u64)> = active
+            .iter()
+            .map(|(id, status, ts)| (id.as_str(), (status.as_str(), *ts)))
+            .collect();
+        let by_id_sql = format!("SELECT t.id,t.title,t.cwd,t.created_at,{activity},{extra},{transcript},{thread_source} FROM threads t WHERE t.archived=0 AND t.source NOT LIKE '%subAgent%' {ordinary} AND t.id=?1 LIMIT 1");
+        if let Ok(mut by_id) = connection.prepare(&by_id_sql) {
+            for (id, _, _) in active {
+                if data.iter().any(|t| t["id"].as_str() == Some(id.as_str())) {
+                    continue;
+                }
+                if let Ok(row) = by_id.query_row([id.as_str()], map_row) {
+                    data.push(row);
+                }
+            }
+        }
+        let observed_at = crate::now_ms();
+        let mut tagged: Vec<(u8, f64, usize, Value)> = data
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut thread)| {
+                let mut rank = 2u8;
+                let mut updated = thread["updatedAt"].as_f64().unwrap_or(0.0);
+                if let Some(id) = thread["id"].as_str() {
+                    if let Some(&(status, ts)) = active_map.get(id) {
+                        rank = if status == "waiting" { 0 } else { 1 };
+                        let active_secs = ts as f64 / 1000.0;
+                        if active_secs > updated {
+                            updated = active_secs;
+                            thread["updatedAt"] = json!(updated);
+                        }
+                        thread["desktop"]["status"] = json!(status);
+                        thread["desktop"]["observedAt"] = json!(observed_at);
+                        thread["status"] = json!({
+                            "type": "active",
+                            "activeFlags": if status == "waiting" { json!(["waitingOnUserInput"]) } else { json!([]) }
+                        });
+                    }
+                }
+                (rank, updated, index, thread)
+            })
+            .collect();
+        tagged.sort_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                if a.0 < 2 {
+                    b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2))
+                } else {
+                    a.2.cmp(&b.2)
+                }
+            })
+        });
+        data = tagged.into_iter().map(|(_, _, _, thread)| thread).collect();
+    }
     for thread in &mut data {
         if let (Some(id),Some(path))=(thread["id"].as_str(),thread["_rollout"].as_str()) {
             if let Some(parent)=crate::forks::parent(home,id,path) {thread["forkedFromId"]=json!(parent);}
@@ -183,5 +253,24 @@ mod tests {
         assert_eq!(recent["data"][0]["id"], "thread-03");
         assert_eq!(recent["data"][1]["id"], "thread-04");
         assert_eq!(recent["data"][0]["updatedAt"], 100.9);
+        // Active and waiting threads are promoted ahead of newer idle rows, even when off page 1.
+        let promoted = page_with_active(
+            root.path(),
+            0,
+            2,
+            true,
+            &[
+                ("thread-00".into(), "waiting".into(), 50_000),
+                ("thread-02".into(), "active".into(), 200_000),
+            ],
+        )
+        .unwrap();
+        assert_eq!(promoted["data"][0]["id"], "thread-00");
+        assert_eq!(promoted["data"][0]["desktop"]["status"], "waiting");
+        assert_eq!(promoted["data"][1]["id"], "thread-02");
+        assert_eq!(promoted["data"][1]["desktop"]["status"], "active");
+        assert_eq!(promoted["data"][1]["updatedAt"], 200.0);
+        assert_eq!(promoted["data"][2]["id"], "thread-03");
+        assert_eq!(promoted["nextCursor"], "2");
     }
 }

@@ -511,3 +511,48 @@ echo '{{"type":"result","is_error":true,"duration_ms":5,"total_cost_usd":0,"resu
     assert!(recorded.contains(&r1));
     assert!(!recorded.contains(&r2), "interrupt must clear pending queued messages: {recorded}");
 }
+
+#[test]
+fn prioritizes_waiting_and_busy_sessions_ahead_of_newer_idle_sessions() {
+    let f = fixture();
+    let index_dir = f.root.path().join("Claude-3p/claude-code-sessions/acct/org");
+    let busy_cli = "11111111-1111-4111-8111-111111111111";
+    let busy_id = "local_11111111-1111-4111-8111-111111111111";
+    let wait_cli = "22222222-2222-4222-8222-222222222222";
+    let wait_id = "local_22222222-2222-4222-8222-222222222222";
+    let newer_cli = "33333333-3333-4333-8333-333333333333";
+    let newer_id = "local_33333333-3333-4333-8333-333333333333";
+    for (id, cli, act) in [
+        (wait_id, wait_cli, 1_700_000_000_000u64),
+        (busy_id, busy_cli, 1_700_000_100_000u64),
+        (newer_id, newer_cli, 1_900_000_000_000u64),
+    ] {
+        fs::write(
+            index_dir.join(format!("{id}.json")),
+            json!({"sessionId":id,"cliSessionId":cli,"cwd":f.cwd,"title":id,"createdAt":act,"lastActivityAt":act,"isArchived":false}).to_string(),
+        )
+        .unwrap();
+    }
+    let sessions_dir = f.root.path().join("claude-home/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let pid = std::process::id();
+    fs::write(
+        sessions_dir.join("busy.json"),
+        json!({"pid":pid,"sessionId":busy_cli,"status":"busy","updatedAt":1_750_000_000_000u64}).to_string(),
+    )
+    .unwrap();
+    let waiting_dir = index_dir.join("waiting-input");
+    fs::create_dir_all(&waiting_dir).unwrap();
+    fs::write(waiting_dir.join(format!("{wait_cli}.json")), "{}").unwrap();
+
+    let list = f.claude.dispatch("claude/thread/list", &json!({"limit":2})).unwrap();
+    let ids: Vec<&str> = list["data"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![wait_id, busy_id], "waiting and busy sessions must rank ahead of newer idle sessions and never be truncated by limit");
+    assert_eq!(list["data"][1]["updatedAtMs"], 1_750_000_000_000u64);
+
+    let full = f.claude.dispatch("claude/thread/list", &json!({"limit":10})).unwrap();
+    let full_ids: Vec<&str> = full["data"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(full_ids[0], wait_id);
+    assert_eq!(full_ids[1], busy_id);
+    assert_eq!(full_ids[2], newer_id);
+}

@@ -19,13 +19,15 @@ pub(super) struct Events {
     reminders: VecDeque<Value>,
     reminder_store: Option<super::reminders::Reminders>,
     request_reminders: HashMap<String,String>,
+    active_threads: HashMap<String, (String, u64)>,
 }
 
 impl Events {
     pub fn new() -> Self {
         Self { epoch: uuid::Uuid::new_v4().to_string(), seq: 0, bytes: 0,
             retained: VecDeque::new(), pending: HashMap::new(), answered: HashSet::new(),
-            answered_order: VecDeque::new(), reminders: VecDeque::new(), reminder_store: None, request_reminders: HashMap::new() }
+            answered_order: VecDeque::new(), reminders: VecDeque::new(), reminder_store: None, request_reminders: HashMap::new(),
+            active_threads: HashMap::new() }
     }
 
     pub fn open(home: &std::path::Path) -> Self {
@@ -61,7 +63,30 @@ impl Events {
         } else if !["thread/", "turn/", "item/"].iter().any(|prefix| method.starts_with(prefix)) {
             return;
         }
-        if method == "turn/completed" {
+        if method == "turn/started" {
+            if let Some(tid) = message["params"]["threadId"].as_str().filter(|s| !s.is_empty()) {
+                let status = if self.active_threads.get(tid).is_some_and(|(s, _)| s == "waiting") {
+                    "waiting"
+                } else {
+                    "active"
+                };
+                self.active_threads.insert(tid.to_owned(), (status.to_owned(), crate::now_ms()));
+            }
+        } else if method == "thread/status/changed" {
+            if let Some(tid) = message["params"]["threadId"].as_str().filter(|s| !s.is_empty()) {
+                match crate::thread_status::runtime_status(&message["params"]["status"]) {
+                    s @ ("active" | "waiting") => {
+                        self.active_threads.insert(tid.to_owned(), (s.to_owned(), crate::now_ms()));
+                    }
+                    _ => {
+                        self.active_threads.remove(tid);
+                    }
+                }
+            }
+        } else if method == "turn/completed" {
+            if let Some(tid) = message["params"]["threadId"].as_str() {
+                self.active_threads.remove(tid);
+            }
             self.remind("completed",&message["params"]["threadId"]);
             let ids: Vec<_> = self.pending.values().filter(|r|r["params"]["threadId"]==message["params"]["threadId"]
                 && r["params"]["turnId"]==message["params"]["turn"]["id"]).map(|r|r["id"].clone()).collect();
@@ -133,6 +158,31 @@ impl Events {
             if self.request_reminders.values().any(|id|event["id"]==*id) { event["pending"]=json!(true); }
         }
         json!({"events":events,"observedAt":crate::now_ms()})
+    }
+
+    pub fn active_threads(&self) -> Value {
+        let now = crate::now_ms();
+        let mut merged: HashMap<String, (String, u64)> = self.active_threads.clone();
+        for req in self.pending.values() {
+            if let Some(tid) = req["params"]["threadId"].as_str().filter(|s| !s.is_empty()) {
+                let ts = merged.get(tid).map_or(now, |(_, t)| *t);
+                merged.insert(tid.to_owned(), ("waiting".to_owned(), ts));
+            }
+        }
+        let mut rows: Vec<(String, String, u64)> = merged
+            .into_iter()
+            .map(|(id, (status, ts))| (id, status, ts))
+            .collect();
+        rows.sort_by(|a, b| {
+            let ra = if a.1 == "waiting" { 0u8 } else { 1u8 };
+            let rb = if b.1 == "waiting" { 0u8 } else { 1u8 };
+            ra.cmp(&rb).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0))
+        });
+        let threads: Vec<Value> = rows
+            .into_iter()
+            .map(|(id, status, ts)| json!({"id":id,"status":status,"updatedAtMs":ts}))
+            .collect();
+        json!({"threads":threads,"observedAt":now})
     }
 
     pub fn position(&self) -> Value { json!({"engineInstanceId":self.epoch,"cursor":self.seq}) }
@@ -234,5 +284,23 @@ mod tests {
         for _ in 0..MAX_EVENTS+2 {events.observe(&json!({"method":"item/started","params":{}}));}
         assert_eq!(events.retained.len(),MAX_EVENTS);
         assert_eq!(events.read(&json!({"engineInstanceId":events.epoch,"afterSeq":0}))["resetRequired"],true);
+    }
+    #[test]
+    fn tracks_active_and_waiting_threads_across_turn_lifecycle() {
+        let mut events = Events::new();
+        events.observe(&json!({"method":"turn/started","params":{"threadId":"t-active"}}));
+        events.observe(&json!({"id":11,"method":"item/commandExecution/requestApproval","params":{"threadId":"t-wait","turnId":"u1"}}));
+        let rows = events.active_threads()["threads"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0]["id"].as_str(), rows[0]["status"].as_str()), (Some("t-wait"), Some("waiting")));
+        assert_eq!((rows[1]["id"].as_str(), rows[1]["status"].as_str()), (Some("t-active"), Some("active")));
+        events.observe(&json!({"method":"turn/completed","params":{"threadId":"t-active","turn":{"id":"u2"}}}));
+        events.observe(&json!({"method":"thread/status/changed","params":{"threadId":"t-wait","status":{"type":"active","activeFlags":[]}}}));
+        events.resolve(&json!(11));
+        let rows = events.active_threads()["threads"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0]["id"].as_str(), rows[0]["status"].as_str()), (Some("t-wait"), Some("active")));
+        events.observe(&json!({"method":"thread/status/changed","params":{"threadId":"t-wait","status":{"type":"idle"}}}));
+        assert!(events.active_threads()["threads"].as_array().unwrap().is_empty());
     }
 }

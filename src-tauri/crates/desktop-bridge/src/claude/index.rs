@@ -95,8 +95,14 @@ pub struct Session {
 
 impl Session {
     /// Desktop metadata is not touched by phone turns; the transcript is.
+    /// Live busy/waiting processes also advance activity before the next message flushes.
     pub fn updated_at(&self) -> u64 {
-        self.activity_at.max(self.message_at)
+        let live_active_at = self
+            .live
+            .as_ref()
+            .filter(|l| matches!(l.status.as_str(), "busy" | "waiting"))
+            .map_or(0, |l| l.updated_at);
+        self.activity_at.max(self.message_at).max(live_active_at)
     }
 }
 

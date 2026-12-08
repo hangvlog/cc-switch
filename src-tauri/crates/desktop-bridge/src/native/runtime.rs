@@ -364,6 +364,8 @@ fn serve(
         json!({"error":{"code":-32001}})
     } else if method == "clawkit/notifications/read" {
         json!({"result":events.lock().unwrap().reminders()})
+    } else if method == "clawkit/active-threads" {
+        json!({"result":events.lock().unwrap().active_threads()})
     } else if method == "clawkit/events/read" {
         json!({"result":events.lock().unwrap().read(&value["params"])})
     } else if method == "clawkit/request/respond" {

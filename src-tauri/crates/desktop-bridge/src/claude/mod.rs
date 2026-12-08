@@ -221,15 +221,22 @@ impl Claude {
         let parents: std::collections::HashMap<&str, &str> = sessions.iter()
             .filter_map(|s| Some((s.id.as_str(), s.started_by.as_deref().filter(|p| *p != s.id && known.contains(p))?)))
             .collect();
-        let data: Vec<Value> = sessions.iter().take(limit).map(|s| {
+        let mut ranked: Vec<(u8, u64, &str, Value)> = sessions.iter().map(|s| {
             let mut summary = self.summary(s, None);
             summary["parentId"] = json!(parents.get(s.id.as_str()));
             summary["forkedFrom"] = json!(s.forked_from);
             summary["lineage"] = json!(s.lineage);
             summary["groupId"] = json!(layout.resolved_group(&s.id, &parents).or_else(|| s.group_id.clone()));
             summary["pinned"] = json!(layout.pinned.contains(&s.id));
-            summary
+            let waiting = summary["desktop"]["waitingOnDesktop"] == true
+                || summary["desktop"]["approvals"].as_array().is_some_and(|a| !a.is_empty());
+            let active = summary["desktop"]["status"] == "running"
+                || summary["desktop"]["live"]["status"] == "busy";
+            let rank = if waiting { 0 } else if active { 1 } else { 2 };
+            (rank, s.updated_at(), s.id.as_str(), summary)
         }).collect();
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(b.2)));
+        let data: Vec<Value> = ranked.into_iter().take(limit).map(|(_, _, _, summary)| summary).collect();
         Ok(json!({
             "data":data,"total":sessions.len(),"projects":projects,"sections":layout.sections,"capability":self.capability(),
         }))
