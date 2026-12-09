@@ -194,4 +194,13 @@ Claude Code CLI（如 `2.1.335`）对所有经本地 UDS 收件箱投递的消�
 - **Claude 会话列表**：`claude/thread/list` 在分页截断前按运行态优先级排序——等待审批/输入（`waiting`）→ 正在执行（`running` / `busy`）→ 其他会话，同类内按最新活跃时间倒序；活跃/等待中的进程同时计入进程 `updatedAt`，避免长工具调用期间排在较新已完成会话后面或掉出分页上限。
 - **Codex 原生引擎列表**：`engine.sock` 适配器在内存中跟踪 `turn/started`、`thread/status/changed`、`turn/completed` 与待处理审批/问答请求并暴露 `clawkit/active-threads`；`desktop/thread/list` 首页（`offset = 0`）将活跃/等待中的会话合并并置顶，同步写入最新运行态与观察时间戳。
 
+### 恢复手机新建会话自动注册至 Claude 桌面端与目标分组（3.20.28）
+
+3.20.23 将手机新建会话切为纯无界面 CLI 后，新会话仅记录在 ClawKit 私有 `claude-sessions.json`（`cli:<uuid>`），Claude Desktop 既不读取该文件也不会自动扫描 `~/.claude/projects/`，导致手机在项目下新建的会话在 Claude 桌面端完全不可见。3.20.28 恢复原生注册链路并兼容 Claude Desktop `18.35363.2` 及 `3.20.24`–`3.20.27` 改进：
+
+- **macOS 原生注册与项目分组**：`claude/thread/create` 先以本地 `/rename` 初始化会话，再通过官方 `claude://resume?session=<uuid>` 注册进 Claude Desktop（写入 `local_<uuid>.json` 与内存会话列表）、切换 Bypass permissions 并移入目标侧边栏手动分组，随后立即经 `UiGuard` 还原原前台应用、Claude 原窗口/会话、草稿光标以及最小化/隐藏状态；首条消息经 UDS `<cross-session-message>` 规范封包投递，若命中 `CliGovernor` 预热上限则平滑回退至桥接 CLI `--resume` 并保持 `groupId` 与 FIFO 续发队列。
+- **Claude Desktop 18.35363.2 辅助功能兼容**：补充紧凑/新版权限触发标签（`Bypass`、`Accept`、`Skip`、`Skip all approvals`、`Manually approve`、`Automatically approve`、`Don't ask`）与分组菜单文案（`Move to group`、`Move to folder`），放宽侧栏更多按钮角色与 `Recents` 容器层级匹配，兼容模型名 `[1m]` 后缀。
+- **Windows 自动收录**：Windows 端首轮 CLI 进程退出后恢复通过 `claude://resume` 导入 Claude Desktop，避免手机新建会话长期滞留在桌面端外。
+
+
 

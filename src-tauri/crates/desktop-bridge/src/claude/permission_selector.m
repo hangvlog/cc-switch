@@ -47,7 +47,7 @@ static BOOL isBypassOption(AXUIElementRef element, NSArray *titles) {
     if (!roleIs(element, @"AXMenuItem")) return NO;
     NSString *name = attribute(element, kAXTitleAttribute);
     for (NSString *title in titles) {
-        if ([name isEqual:title] || [name hasPrefix:[title stringByAppendingString:@" "]]) return YES;
+        if ([name isEqual:title] || [name hasPrefix:[title stringByAppendingString:@" "]] || [name hasPrefix:[title stringByAppendingString:@"\n"]]) return YES;
     }
     return NO;
 }
@@ -127,6 +127,8 @@ static BOOL isBlankDraft(NSString *text) {
 @interface ClawKitUiSnapshot : NSObject
 @property (nonatomic) pid_t frontmostPid;
 @property (nonatomic) BOOL claudeWasFrontmost;
+@property (nonatomic) BOOL claudeWasHidden;
+@property (nonatomic) BOOL mainWindowWasMinimized;
 @property (nonatomic, copy) NSString *focusedWindowTitle;
 @property (nonatomic, copy) NSString *mainSessionPath;
 @property (nonatomic) BOOL hasPrompt;
@@ -142,8 +144,9 @@ static BOOL isBlankDraft(NSString *text) {
 // A successful press only means AX accepted the action. The Rust caller
 // verifies persistence in Claude's own session record before sending.
 static int pickMode(AXUIElementRef app, NSString *path) {
-    NSArray *bypass = @[@"Bypass permissions", @"绕过权限", @"跳过权限", @"略過權限"];
-    NSArray *modes = @[@"Accept edits", @"Ask permissions", @"Manual", @"Auto", @"Plan", @"Plan mode",
+    NSArray *bypass = @[@"Bypass permissions", @"Bypass", @"Skip all approvals", @"Skip", @"绕过权限", @"跳过权限", @"略過權限"];
+    NSArray *modes = @[@"Accept edits", @"Accept", @"Ask permissions", @"Manual", @"Manually approve", @"Auto",
+                       @"Automatically approve", @"Plan", @"Plan mode", @"Don’t ask", @"Don't ask",
                        @"接受编辑", @"自动接受编辑", @"手动", @"自动", @"计划", @"接受編輯", @"手動", @"自動", @"計畫"];
     BOOL opened = NO, selected = NO, confirmed = NO;
     for (NSUInteger attempt = 0; attempt < 28; attempt++) {
@@ -153,20 +156,20 @@ static int pickMode(AXUIElementRef app, NSString *path) {
                 if (opened) return 2;
             } else {
                 NSArray *controls = matches(@[page], ^BOOL(AXUIElementRef e) {
-                    return roleIs(e, @"AXPopUpButton") || roleIs(e, @"AXMenuItem") ||
+                    return roleIs(e, @"AXPopUpButton") || roleIs(e, @"AXMenuButton") || roleIs(e, @"AXMenuItem") ||
                            roleIs(e, @"AXHeading") || roleIs(e, @"AXButton");
                 });
                 NSMutableArray *candidates = [NSMutableArray array];
                 BOOL question = NO;
                 for (id obj in controls) {
                     AXUIElementRef e = (__bridge AXUIElementRef)obj;
-                    if (roleIs(e, @"AXPopUpButton") && hasTitle(e, bypass)) return 0;
-                    if (roleIs(e, @"AXHeading") && hasTitle(e, @[@"Bypass all permissions?", @"绕过所有权限？", @"略過所有權限？"])) question = YES;
+                    if ((roleIs(e, @"AXPopUpButton") || roleIs(e, @"AXMenuButton")) && hasTitle(e, bypass)) return 0;
+                    if (roleIs(e, @"AXHeading") && hasTitle(e, @[@"Bypass all permissions?", @"Skip all approvals?", @"绕过所有权限？", @"略過所有權限？"])) question = YES;
                 }
                 for (id obj in controls) {
                     AXUIElementRef e = (__bridge AXUIElementRef)obj;
                     if (![attribute(e, kAXEnabledAttribute) boolValue]) continue;
-                    if ((!opened && roleIs(e, @"AXPopUpButton") && hasTitle(e, modes)) ||
+                    if ((!opened && (roleIs(e, @"AXPopUpButton") || roleIs(e, @"AXMenuButton")) && hasTitle(e, modes)) ||
                         (opened && !selected && isBypassOption(e, bypass)) ||
                         (selected && !confirmed && question && roleIs(e, @"AXButton") && hasTitle(e, bypass))) {
                         [candidates addObject:obj];
@@ -216,15 +219,8 @@ static void openDeepLinkBackground(NSString *url) {
     NSTask *task = [[NSTask alloc] init];
     task.launchPath = @"/usr/bin/open";
     task.arguments = @[@"-g", url];
-    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
-    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    @try {
-        [task launch];
-        [task waitUntilExit];
-    } @catch (NSException *ex) {
-        (void)ex;
-    }
+    task.standardInput = task.standardOutput = task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    @try { [task launch]; [task waitUntilExit]; } @catch (NSException *ex) { (void)ex; }
 }
 
 void *clawkit_claude_capture_ui(void) {
@@ -236,15 +232,18 @@ void *clawkit_claude_capture_ui(void) {
             [frontBundle isEqual:@"com.apple.ScreenSaver.Engine"]) return NULL;
         NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.anthropic.claudefordesktop"];
         if (apps.count != 1) return NULL;
+        NSRunningApplication *claudeApp = apps.firstObject;
         ClawKitUiSnapshot *snap = [[ClawKitUiSnapshot alloc] init];
         snap.frontmostPid = front ? front.processIdentifier : 0;
         snap.claudeWasFrontmost = [frontBundle isEqual:@"com.anthropic.claudefordesktop"];
-        AXUIElementRef ax = AXUIElementCreateApplication([apps.firstObject processIdentifier]);
+        snap.claudeWasHidden = claudeApp.isHidden;
+        AXUIElementRef ax = AXUIElementCreateApplication(claudeApp.processIdentifier);
         AXUIElementSetMessagingTimeout(ax, 0.4);
         id focusedWin = attribute(ax, kAXFocusedWindowAttribute);
         if (focusedWin && roleIs((__bridge AXUIElementRef)focusedWin, @"AXWindow"))
             snap.focusedWindowTitle = attribute((__bridge AXUIElementRef)focusedWin, kAXTitleAttribute);
         id mainWin = nil, mainPage = findMainAppWebArea(ax, &mainWin);
+        if (mainWin) snap.mainWindowWasMinimized = [attribute((__bridge AXUIElementRef)mainWin, kAXMinimizedAttribute) boolValue];
         if (mainPage) {
             NSURL *url = attribute((__bridge AXUIElementRef)mainPage, kAXURLAttribute);
             if ([url isKindOfClass:[NSURL class]] && url.path.length > 0) snap.mainSessionPath = url.path;
@@ -267,10 +266,7 @@ void *clawkit_claude_capture_ui(void) {
 
 void clawkit_claude_free_ui(void *rawSnapshot) {
     if (!rawSnapshot) return;
-    @autoreleasepool {
-        ClawKitUiSnapshot *snap = (__bridge_transfer ClawKitUiSnapshot *)rawSnapshot;
-        (void)snap;
-    }
+    @autoreleasepool { ClawKitUiSnapshot *snap = (__bridge_transfer ClawKitUiSnapshot *)rawSnapshot; (void)snap; }
 }
 
 int clawkit_claude_restore_ui(void *rawSnapshot, const char *importedSessionId) {
@@ -360,20 +356,28 @@ int clawkit_claude_restore_ui(void *rawSnapshot, const char *importedSessionId) 
                     }
                 }
             }
-        } else if (snap.frontmostPid > 0) {
-            AXUIElementRef prevAx = AXUIElementCreateApplication(snap.frontmostPid);
-            if (prevAx) {
-                AXUIElementSetMessagingTimeout(prevAx, 0.3);
-                AXUIElementSetAttributeValue(prevAx, kAXFrontmostAttribute, kCFBooleanTrue);
-                CFRelease(prevAx);
-            }
-            NSRunningApplication *prev = [NSRunningApplication runningApplicationWithProcessIdentifier:snap.frontmostPid];
-            if (prev && !prev.terminated) {
+        } else {
+            if (snap.frontmostPid > 0) {
+                AXUIElementRef prevAx = AXUIElementCreateApplication(snap.frontmostPid);
+                if (prevAx) {
+                    AXUIElementSetMessagingTimeout(prevAx, 0.3);
+                    AXUIElementSetAttributeValue(prevAx, kAXFrontmostAttribute, kCFBooleanTrue);
+                    CFRelease(prevAx);
+                }
+                NSRunningApplication *prev = [NSRunningApplication runningApplicationWithProcessIdentifier:snap.frontmostPid];
+                if (prev && !prev.terminated) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                [prev activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                    [prev activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 #pragma clang diagnostic pop
+                }
             }
+            if (snap.mainWindowWasMinimized) {
+                id mainWin = nil;
+                findMainAppWebArea(ax, &mainWin);
+                if (mainWin) AXUIElementSetAttributeValue((__bridge AXUIElementRef)mainWin, kAXMinimizedAttribute, kCFBooleanTrue);
+            }
+            if (snap.claudeWasHidden) [apps.firstObject hide];
         }
         CFRelease(ax);
         return 0;

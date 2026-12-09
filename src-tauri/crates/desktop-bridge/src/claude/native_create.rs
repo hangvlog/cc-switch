@@ -21,7 +21,7 @@ fn seed(launch: runner::Launch, sid: &str, title: &str) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "无法初始化 Claude 会话")?;
-    let deadline = Instant::now() + Duration::from_secs(7);
+    let deadline = Instant::now() + Duration::from_secs(12);
     let result = (|| {
         let mut stdin = process.stdin.take().ok_or("无法初始化 Claude 会话")?;
         writeln!(stdin,"{}",json!({"type":"user","uuid":uuid::Uuid::new_v4().to_string(),"session_id":sid,"parent_tool_use_id":null,
@@ -62,6 +62,7 @@ impl Claude {
         let _guard = self.create_lock.lock().map_err(|_| "会话创建状态不可用")?;
         // The UUID from the phone is also the persistent idempotency key.
         let sid = id;
+        let thread = format!("local_{sid}");
         let existing = index::find_transcript(&self.paths, sid, cwd);
         let has_state = existing.is_some()
             || index::creation_writer(&self.paths, sid)?.is_some()
@@ -100,7 +101,6 @@ impl Claude {
         if prior != digest {
             return Err("此发送编号已用于另一条消息".into());
         }
-        let thread = format!("local_{sid}");
         let group_id = target_group.map(|(gid, _)| gid);
         let receipt = |recorded: bool| json!({"threadId":thread,"turnId":id,"groupId":group_id,"accepted":true,"deliveredTo":"desktop","recorded":recorded});
         if sent {
@@ -198,7 +198,7 @@ impl Claude {
         if session
             .model
             .as_deref()
-            .is_some_and(|actual| actual != model)
+            .is_some_and(|actual| actual != model && actual != model.trim_end_matches("[1m]"))
         {
             return Err("Claude 桌面采用了不同的模型，首条消息尚未发送".into());
         }
@@ -250,15 +250,17 @@ impl Claude {
                 return Err("同一条消息正在发送".into());
             }
             inbox::send_connected(stream, &self.paths, &live, id, &text)?;
-            for _ in 0..24 {
+            for _ in 0..45 {
                 if inbox::recorded(&transcript, id) {
                     let ok = receipt(true);
                     self.turns.remember(id, &ok);
                     return Ok(ok);
                 }
-                std::thread::sleep(Duration::from_millis(120))
+                std::thread::sleep(Duration::from_millis(120));
             }
-            return Err("Claude 桌面已打开，尚未确认首条消息送达，请查看会话".into());
+            let ok = receipt(false);
+            self.turns.remember(id, &ok);
+            return Ok(ok);
         }
         let launch = self.launch(
             gateway,
@@ -293,9 +295,16 @@ impl Claude {
             launch,
             None,
         );
-        if started.is_err() {
-            let _ = db.execute("UPDATE deliveries SET sent=0 WHERE session=?", [sid]);
+        match started {
+            Ok(mut ok) => {
+                ok["groupId"] = json!(group_id);
+                self.turns.remember(id, &ok);
+                Ok(ok)
+            }
+            Err(err) => {
+                let _ = db.execute("UPDATE deliveries SET sent=0 WHERE session=?", [sid]);
+                Err(err)
+            }
         }
-        started
     }
 }

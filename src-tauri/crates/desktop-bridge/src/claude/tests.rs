@@ -247,7 +247,20 @@ fn delivers_to_the_process_the_desktop_runs() {
 }
 
 #[test]
-fn headless_create_never_hijacks_desktop_window_and_preserves_group_and_idempotency() {
+fn new_sessions_do_not_send_the_user_message_when_desktop_initialization_fails() {
+    let mut f = fixture();
+    f.claude.set_adopter(Arc::new(|_| Err("test desktop unavailable".into())));
+    let id = uuid::Uuid::new_v4().to_string();
+    let result = f.claude.dispatch("claude/thread/create", &json!({"cwd":f.cwd,"requestId":id,"text":"new thread"}));
+    assert!(result.is_err());
+    assert!(f.claude.turns.receipt(&id).is_none());
+    assert!(f.claude.turns.running(&id).is_none());
+}
+
+#[test]
+fn retries_an_imported_creation_without_navigating_or_delivering_twice() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let mut f = fixture();
@@ -256,54 +269,91 @@ fn headless_create_never_hijacks_desktop_window_and_preserves_group_and_idempote
         "dframe-code-sections":{"s":{"sections":[{"id":"cg-1","kind":"manual","name":"Media-Self","order":0}]}},
         "dframe-group-scopes":{"s":{"assignments":{format!("code:{LOCAL_ID}"):"cg-1"}}}
     }}}).to_string()).unwrap();
-    let cli = f.root.path().join("fake-claude-headless");
-    let project_dir = f.claude.paths.claude_home.join("projects").join(index::encode_project(&f.cwd));
-    fs::write(&cli, format!(
-        "#!/bin/sh\nread first\nmkdir -p '{}'\nprintf '%s\\n' \"$first\" >> '{}/'\"$9\"'.jsonl'\necho '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"S\"}}'\necho '{{\"type\":\"assistant\",\"uuid\":\"a1\",\"parent_tool_use_id\":null,\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"HEADLESS_OK\"}}]}}}}'\necho '{{\"type\":\"result\",\"is_error\":false,\"duration_ms\":5,\"total_cost_usd\":0,\"result\":\"ok\"}}'\n",
-        project_dir.display(), project_dir.display()
-    )).unwrap();
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
-    f.claude.paths.cli_override = Some(cli);
-
-    let desktop_opens = Arc::new(AtomicUsize::new(0));
-    let opens = desktop_opens.clone();
-    f.claude.set_adopter(Arc::new(move |_| {
-        opens.fetch_add(1, Ordering::SeqCst);
-        Err("must not open Claude Desktop window".into())
-    }));
-
+    let paths = &f.claude.paths;
     let sid = uuid::Uuid::new_v4().to_string();
-    let events = f.claude.events();
-    let params = json!({"cwd":f.cwd,"groupId":"cg-1","requestId":sid,"text":"headless prompt"});
+    let thread = format!("local_{sid}");
+    native_approval::prepare(paths, &f.cwd, &sid).unwrap();
+    let transcript = paths.claude_home.join("projects").join(index::encode_project(&f.cwd))
+        .join(format!("{sid}.jsonl"));
+    fs::write(&transcript, "").unwrap();
+    fs::write(paths.claude_home.join("settings.json"), r#"{"crossSessionInbound":"accept"}"#).unwrap();
+    let native = paths.app_data.as_ref().unwrap().join("claude-code-sessions/acct/org");
+    let native_path = native.join(format!("{thread}.json"));
+    let native_record = json!({
+        "sessionId":thread,"cliSessionId":sid,"cwd":f.cwd,"permissionMode":"bypassPermissions"
+    }).to_string();
+    let sessions = paths.claude_home.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let socket_dir = tempfile::Builder::new().prefix("ck-retry-").tempdir_in("/tmp").unwrap();
+    let socket = socket_dir.path().join("inbox");
+    let pid = std::process::id();
+    let writer_record = sessions.join(format!("{pid}.json"));
+    let mut writer = json!({"pid":pid,"sessionId":sid,"hostSessionId":LOCAL_ID,"messagingSocketPath":socket});
+    fs::write(&writer_record, writer.to_string()).unwrap();
+    let imports = Arc::new(AtomicUsize::new(0));
+    let calls = imports.clone();
+    f.claude.set_adopter(Arc::new(move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Err("unexpected desktop navigation".into())
+    }));
+    let params = json!({"cwd":f.cwd,"groupId":"cg-1","requestId":sid,"text":"retry"});
+    let wrong_owner = f.claude.dispatch("claude/thread/create", &params).unwrap_err();
+    assert!(wrong_owner.contains("其他 Claude 进程"), "{wrong_owner}");
+    assert_eq!(imports.load(Ordering::SeqCst), 0);
+
+    // A live writer already claims the CLI ID before the native index exists.
+    // Reject ambiguous reads and wait for the original writer when it matches.
+    writer["hostSessionId"] = json!(thread);
+    fs::write(&writer_record, writer.to_string()).unwrap();
+    fs::write(&native_path, "{").unwrap();
+    let unreadable = f.claude.dispatch("claude/thread/create", &params).unwrap_err();
+    assert!(unreadable.contains("索引"), "{unreadable}");
+    // The process may still advertise a socket which is no longer listening.
+    fs::write(&native_path, &native_record).unwrap();
+    let disconnected = f.claude.dispatch("claude/thread/create", &params).unwrap_err();
+    assert!(disconnected.contains("无法连接"), "{disconnected}");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::remove_file(&native_path).unwrap();
+    let publish_index = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        fs::write(native_path, native_record).unwrap();
+    });
+    listener.set_nonblocking(true).unwrap();
+    let receiver = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("inbox did not receive the message: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let msg: Value = serde_json::from_str(&BufReader::new(stream).lines().next().unwrap().unwrap()).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(transcript).unwrap();
+        writeln!(file, "{msg}").unwrap();
+        (msg, listener)
+    });
     let receipt = f.claude.dispatch("claude/thread/create", &params).unwrap();
-    assert_eq!(receipt["threadId"], format!("cli:{sid}"));
+    assert_eq!(receipt["threadId"], thread);
     assert_eq!(receipt["groupId"], "cg-1");
-    assert_eq!(receipt["accepted"], true);
-    assert_eq!(desktop_opens.load(Ordering::SeqCst), 0);
-
-    // Reading while transcript may not yet be flushed must not fail.
-    let early = f.claude.dispatch("claude/thread/read", &json!({"threadId":format!("cli:{sid}")})).unwrap();
-    assert_eq!(early["thread"]["groupId"], "cg-1");
-
-    let mut seen = Vec::new();
-    let done = wait_for(&events, &mut seen, "completed");
-    assert_eq!(done["params"]["status"], "completed");
-    assert_eq!(desktop_opens.load(Ordering::SeqCst), 0);
-
-    // List exposes the new session inside the requested manual section.
-    let list = f.claude.dispatch("claude/thread/list", &json!({})).unwrap();
-    let created = list["data"].as_array().unwrap().iter().find(|t| t["id"] == format!("cli:{sid}")).unwrap();
-    assert_eq!(created["groupId"], "cg-1");
-    assert_eq!(created["cwd"], f.cwd);
-
-    // Duplicate requestId is idempotent both in memory and after simulated restart.
-    assert_eq!(f.claude.dispatch("claude/thread/create", &params).unwrap(), receipt);
+    assert_eq!(receipt["recorded"], true);
+    publish_index.join().unwrap();
+    let (msg, listener) = receiver.join().unwrap();
+    assert_eq!(msg["uuid"], sid);
+    assert_eq!(msg["from"], inbox::FROM);
+    assert!(msg["message"]["content"].as_str().unwrap().starts_with("<cross-session-message "));
+    let altered = json!({"cwd":f.cwd,"groupId":"cg-1","requestId":sid,"text":"different payload"});
+    let conflict = f.claude.dispatch("claude/thread/create", &altered).unwrap_err();
+    assert!(conflict.contains("另一条消息"), "{conflict}");
+    // Clear in-memory receipts as on service restart. The persistent receipt
+    // must reconcile the original message without a second inbox delivery.
     f.claude.turns = runner::Turns::default();
-    fs::write(project_dir.join(format!("{sid}.jsonl")), "").unwrap();
-    let after_restart = f.claude.dispatch("claude/thread/create", &params).unwrap();
-    assert_eq!(after_restart["threadId"], format!("cli:{sid}"));
-    assert_eq!(after_restart["groupId"], "cg-1");
-    assert_eq!(desktop_opens.load(Ordering::SeqCst), 0);
+    assert_eq!(f.claude.dispatch("claude/thread/create", &params).unwrap(), receipt);
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(imports.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -435,36 +485,60 @@ done
 }
 
 #[test]
-fn headless_create_allows_immediate_queue_before_transcript_exists_and_falls_back_to_resume() {
+fn imported_creation_falls_back_to_cli_when_desktop_yields_warm_writer_and_supports_fifo_queue() {
     let mut f = fixture();
+    let cfg = f.root.path().join("Claude-3p/claude_desktop_config.json");
+    fs::write(&cfg, json!({"preferences":{"epitaxyPrefs":{
+        "dframe-code-sections":{"s":{"sections":[{"id":"cg-1","kind":"manual","name":"Media-Self","order":0}]}},
+        "dframe-group-scopes":{"s":{"assignments":{format!("code:{LOCAL_ID}"):"cg-1"}}}
+    }}}).to_string()).unwrap();
     let gate = f.root.path().join("release-create-turn-1");
     let log = f.root.path().join("single-turn.log");
     let cli = f.root.path().join("fake-claude-single-exit");
-    // Simulates a CLI that exits immediately after turn 1's result; turn 2 must respawn with --resume.
+    // Handles both /rename seed and single-turn --resume so turn 2 must respawn with --resume.
     fs::write(&cli, format!(
         r#"#!/bin/sh
 read line
+case "$line" in *'/rename '*) exit 0;; esac
 printf '%s|%s\n' "$*" "$line" >> '{}'
 echo '{{"type":"system","subtype":"init","session_id":"S"}}'
-case "$*" in
-  *--session-id*) while [ ! -f '{}' ]; do sleep 0.02; done ;;
-esac
+if [ ! -f '{}' ]; then
+  while [ ! -f '{}' ]; do sleep 0.02; done
+fi
 echo '{{"type":"assistant","uuid":"a1","parent_tool_use_id":null,"message":{{"role":"assistant","content":[{{"type":"text","text":"OK"}}]}}}}'
 echo '{{"type":"result","is_error":false,"duration_ms":5,"total_cost_usd":0,"result":"ok"}}'
 "#,
-        log.display(), gate.display()
+        log.display(), gate.display(), gate.display()
     )).unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
     f.claude.paths.cli_override = Some(cli);
 
-    let events = f.claude.events();
+    let paths = f.claude.paths.clone();
+    let cwd = f.cwd.clone();
     let sid = uuid::Uuid::new_v4().to_string();
     let r2 = uuid::Uuid::new_v4().to_string();
-    let receipt = f.claude.dispatch("claude/thread/create", &json!({"cwd":f.cwd,"requestId":sid,"text":"msg1"})).unwrap();
-    let tid = receipt["threadId"].as_str().unwrap().to_string();
+    let thread = format!("local_{sid}");
+    let native_dir = paths.app_data.as_ref().unwrap().join("claude-code-sessions/acct/org");
+    let project_dir = paths.claude_home.join("projects").join(index::encode_project(&cwd));
+    let thread_for_adopt = thread.clone();
+    f.claude.set_adopter(Arc::new(move |id| {
+        fs::write(project_dir.join(format!("{id}.jsonl")), "").unwrap();
+        fs::write(native_dir.join(format!("{thread_for_adopt}.json")), json!({
+            "sessionId": thread_for_adopt, "cliSessionId": id, "cwd": cwd, "permissionMode": "acceptEdits"
+        }).to_string()).unwrap();
+        Ok(())
+    }));
 
-    // Immediately queue message 2 even though no .jsonl transcript exists on disk yet.
-    let q2 = f.claude.dispatch("claude/turn/start", &json!({"threadId":tid,"requestId":r2,"text":"msg2"})).unwrap();
+    let events = f.claude.events();
+    let params = json!({"cwd":f.cwd,"groupId":"cg-1","requestId":sid,"text":"msg1"});
+    let receipt = f.claude.dispatch("claude/thread/create", &params).unwrap();
+    assert_eq!(receipt["threadId"], thread);
+    assert_eq!(receipt["groupId"], "cg-1");
+    assert_eq!(receipt["accepted"], true);
+    assert_eq!(f.claude.dispatch("claude/thread/create", &params).unwrap(), receipt);
+
+    // Queue message 2 while turn 1 is still running on the fallback CLI process.
+    let q2 = f.claude.dispatch("claude/turn/start", &json!({"threadId":thread,"requestId":r2,"text":"msg2"})).unwrap();
     assert_eq!(q2["accepted"], true);
     assert_eq!(q2["queued"], true);
 
@@ -475,8 +549,8 @@ echo '{{"type":"result","is_error":false,"duration_ms":5,"total_cost_usd":0,"res
 
     let recorded = fs::read_to_string(&log).unwrap();
     let lines: Vec<&str> = recorded.lines().collect();
-    assert_eq!(lines.len(), 2, "expected --session-id then --resume, got: {recorded}");
-    assert!(lines[0].contains("--session-id") && lines[0].contains(&sid));
+    assert_eq!(lines.len(), 2, "expected two --resume turns, got: {recorded}");
+    assert!(lines[0].contains("--resume") && lines[0].contains(&sid) && lines[0].contains(&sid));
     assert!(lines[1].contains("--resume") && lines[1].contains(&sid) && lines[1].contains(&r2));
 }
 

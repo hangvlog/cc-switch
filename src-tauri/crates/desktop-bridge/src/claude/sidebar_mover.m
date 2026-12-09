@@ -88,7 +88,7 @@ static BOOL smIsRecentsButton(AXUIElementRef element) {
 }
 
 static BOOL smMatchesMoreOptions(AXUIElementRef element, NSString *sessionTitle) {
-    if (!smRoleIs(element, @"AXPopUpButton")) return NO;
+    if (!smRoleIs(element, @"AXPopUpButton") && !smRoleIs(element, @"AXButton") && !smRoleIs(element, @"AXMenuButton")) return NO;
     if (![smAttribute(element, kAXEnabledAttribute) boolValue]) return NO;
     NSString *label = smLabel(element);
     if (label.length == 0 || sessionTitle.length == 0) return NO;
@@ -112,10 +112,11 @@ static BOOL smIsMoveToSection(AXUIElementRef element) {
     if (![smAttribute(element, kAXEnabledAttribute) boolValue]) return NO;
     NSString *label = smLabel(element);
     NSArray *titles = @[
-        @"Move to section", @"Déplacer vers une section", @"In Abschnitt verschieben",
+        @"Move to section", @"Move to group", @"Move to folder",
+        @"Déplacer vers une section", @"In Abschnitt verschieben",
         @"Mover a la sección", @"Mover a sección", @"Mover para a seção",
         @"Pindahkan ke bagian", @"Sposta nella sezione", @"सेक्शन में ले जाएं",
-        @"セクションに移動", @"섹션으로 이동", @"移动到分组", @"移至分组", @"移至分区"
+        @"セクションに移動", @"섹션으로 이동", @"移动到分组", @"移至分组", @"移至分区", @"移动到文件夹"
     ];
     return [titles containsObject:label];
 }
@@ -155,21 +156,25 @@ static NSArray *smRecentsRows(id page) {
     } else {
         [NSThread sleepForTimeInterval:0.12];
     }
-    id heading = smAttribute(btn, kAXParentAttribute);
-    id headerGroup = heading ? smAttribute((__bridge AXUIElementRef)heading, kAXParentAttribute) : nil;
-    id sidebarList = headerGroup ? smAttribute((__bridge AXUIElementRef)headerGroup, kAXParentAttribute) : nil;
-    NSArray *siblings = sidebarList ? smAttribute((__bridge AXUIElementRef)sidebarList, kAXChildrenAttribute) : nil;
-    if (!siblings || !headerGroup) return @[];
     NSMutableArray *rows = [NSMutableArray array];
-    BOOL afterHeader = NO;
-    for (id child in siblings) {
-        if (CFEqual((__bridge CFTypeRef)child, (__bridge CFTypeRef)headerGroup)) {
-            afterHeader = YES;
-            continue;
+    id node = buttons.firstObject;
+    for (NSUInteger depth = 0; depth < 4 && node; depth++) {
+        id parent = smAttribute((__bridge AXUIElementRef)node, kAXParentAttribute);
+        if (!parent || smRoleIs((__bridge AXUIElementRef)parent, @"AXWebArea")) break;
+        NSArray *siblings = smAttribute((__bridge AXUIElementRef)parent, kAXChildrenAttribute);
+        if (siblings.count > 1) {
+            BOOL afterNode = NO;
+            for (id child in siblings) {
+                if (CFEqual((__bridge CFTypeRef)child, (__bridge CFTypeRef)node)) {
+                    afterNode = YES;
+                    continue;
+                }
+                if (!afterNode) continue;
+                if (smRoleIs((__bridge AXUIElementRef)child, @"AXHeading")) break;
+                [rows addObject:child];
+            }
         }
-        if (!afterHeader) continue;
-        if (smRoleIs((__bridge AXUIElementRef)child, @"AXHeading")) break;
-        [rows addObject:child];
+        node = parent;
     }
     return rows;
 }

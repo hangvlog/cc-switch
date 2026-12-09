@@ -190,10 +190,6 @@ pub(super) fn assign_section(
     }
 }
 
-pub(super) fn ensure(paths: &Paths, session: &index::Session) -> Result<(), String> {
-    ensure_with_open(paths, session, false)
-}
-
 pub(super) fn ensure_in_place(paths: &Paths, session: &index::Session, already_opened: bool) -> Result<(), String> {
     ensure_with_open(paths, session, already_opened)
 }
