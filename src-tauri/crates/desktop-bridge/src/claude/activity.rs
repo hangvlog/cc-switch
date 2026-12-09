@@ -51,6 +51,13 @@ fn scan(chunk: &[u8], partial_first_line: bool) -> Option<u64> {
         lines.remove(0);
     }
     lines.iter().rev().find_map(|line| {
+        let text = std::str::from_utf8(line).ok()?;
+        if !text.contains("\"timestamp\"")
+            || (!text.contains("\"user\"") && !text.contains("\"assistant\""))
+            || text.contains("\"isSidechain\":true")
+        {
+            return None;
+        }
         let record: Value = serde_json::from_slice(line).ok()?;
         if !matches!(record["type"].as_str(), Some("user" | "assistant")) || record["isSidechain"] == true {
             return None;

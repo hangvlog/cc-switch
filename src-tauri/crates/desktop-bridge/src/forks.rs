@@ -105,21 +105,35 @@ impl Bridge {
 // Codex records ordinary forks in the first rollout metadata record. Attached
 // parents and spawned agents are separate relationships.
 pub(crate) fn parent(home: &Path, id: &str, path: &str) -> Option<String> {
-    let path = Path::new(path).canonicalize().ok()?;
-    if !path.starts_with(home.canonicalize().ok()?.join("sessions")) {
-        return None;
+    use std::{collections::HashMap, sync::{Mutex, OnceLock}};
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), Option<String>>>> = OnceLock::new();
+    let key = (id.to_owned(), path.to_owned());
+    if let Ok(guard) = CACHE.get_or_init(Default::default).lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
     }
-    let mut first = Vec::new();
-    BufReader::new(std::fs::File::open(path).ok()?)
-        .take(256 * 1024)
-        .read_until(b'\n', &mut first)
-        .ok()?;
-    let data: Value = serde_json::from_slice(&first).ok()?;
-    if data["type"] != "session_meta" || data["payload"]["id"] != id {
-        return None;
+    let resolved = Path::new(path).canonicalize().ok().and_then(|resolved| {
+        if !resolved.starts_with(home.canonicalize().ok()?.join("sessions")) {
+            return None;
+        }
+        let mut first = Vec::new();
+        BufReader::new(std::fs::File::open(resolved).ok()?)
+            .take(256 * 1024)
+            .read_until(b'\n', &mut first)
+            .ok()?;
+        let data: Value = serde_json::from_slice(&first).ok()?;
+        if data["type"] != "session_meta" || data["payload"]["id"] != id {
+            return None;
+        }
+        let parent = data["payload"]["forked_from_id"].as_str()?;
+        uuid::Uuid::parse_str(parent).ok().map(|_| parent.to_owned())
+    });
+    if let Ok(mut guard) = CACHE.get_or_init(Default::default).lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(key, resolved.clone());
     }
-    let parent = data["payload"]["forked_from_id"].as_str()?;
-    uuid::Uuid::parse_str(parent)
-        .ok()
-        .map(|_| parent.to_owned())
+    resolved
 }

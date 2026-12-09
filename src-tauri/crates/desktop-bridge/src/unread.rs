@@ -3,22 +3,13 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    io::Read,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-fn document(path: &Path, max: u64) -> Option<Value> {
-    let mut data = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(max + 1)
-        .read_to_end(&mut data)
-        .ok()?;
-    if data.len() as u64 > max {
-        return None;
-    }
-    serde_json::from_slice(&data).ok()
+fn document(path: &Path, max: u64) -> Option<Arc<Value>> {
+    crate::file_cache::json(path, max)
 }
 fn context(home: &Path) -> Option<(Value, String, String)> {
     let auth = document(&home.join("auth.json"), 128 * 1024)?;

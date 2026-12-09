@@ -1,17 +1,39 @@
 //! Offline preview fallback only. Runtime status must come from the original owner.
 use serde_json::{json, Value};
-use std::{fs::File, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::Path};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+struct CachedSummary {
+    stamp: crate::file_cache::FileStamp,
+    summary: Option<Value>,
+}
 
 pub fn read(home: &Path, thread: &str, raw_path: &str) -> Option<Value> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, PathBuf), CachedSummary>>> = OnceLock::new();
     let home=home.canonicalize().ok()?;
     let path=Path::new(raw_path).canonicalize().ok()?;
     if !path.starts_with(home.join("sessions")){return None;}
-    let mut file=File::open(path).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let stamp = crate::file_cache::FileStamp::of(&meta);
+    let key = (thread.to_owned(), path.clone());
+    if let Ok(guard) = CACHE.get_or_init(Default::default).lock() {
+        if let Some(hit) = guard.get(&key) {
+            if hit.stamp == stamp {
+                return hit.summary.clone();
+            }
+        }
+    }
+    let mut file=File::open(&path).ok()?;
     let mut header=String::new();
     BufReader::new((&mut file).take(1024*1024)).read_line(&mut header).ok()?;
-    let meta:Value=serde_json::from_str(&header).ok()?;
-    if meta["type"]!="session_meta" || meta["payload"]["id"]!=thread{return None;}
-    let size=file.metadata().ok()?.len();let start=size.saturating_sub(512*1024);
+    let meta_json:Value=serde_json::from_str(&header).ok()?;
+    if meta_json["type"]!="session_meta" || meta_json["payload"]["id"]!=thread{return None;}
+    let size=meta.len();let start=size.saturating_sub(512*1024);
     file.seek(SeekFrom::Start(start)).ok()?;let mut bytes=Vec::new();file.take(512*1024).read_to_end(&mut bytes).ok()?;
     let mut summary=None;
     for (index,line) in bytes.split(|b|*b==b'\n').enumerate(){
@@ -28,7 +50,14 @@ pub fn read(home: &Path, thread: &str, raw_path: &str) -> Option<Value> {
             if !text.is_empty(){summary=Some(text);}
         }
     }
-    Some(json!({"summary":summary.map(|s|preview(&s))}))
+    let value = Some(json!({"summary":summary.map(|s|preview(&s))}));
+    if let Ok(mut guard) = CACHE.get_or_init(Default::default).lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, CachedSummary { stamp, summary: value.clone() });
+    }
+    value
 }
 
 /// The desktop reads the newest visible agentMessage, including streamed commentary.

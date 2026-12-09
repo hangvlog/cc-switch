@@ -115,24 +115,53 @@ pub fn encode_project(cwd: &str) -> String {
 }
 
 pub fn find_transcript(paths: &Paths, cli_id: &str, cwd: &str) -> Option<PathBuf> {
+    find_transcript_with(paths, cli_id, cwd, None)
+}
+
+fn find_transcript_with(
+    paths: &Paths,
+    cli_id: &str,
+    cwd: &str,
+    lookup: Option<&HashMap<String, Option<PathBuf>>>,
+) -> Option<PathBuf> {
     if !is_uuid(cli_id) {
         return None;
     }
     let projects = paths.claude_home.join("projects");
     let name = format!("{cli_id}.jsonl");
-    let mut variants = vec![cwd.to_string()];
-    if let Ok(real) = fs::canonicalize(cwd) {
-        variants.push(real.to_string_lossy().into_owned());
-    }
-    for variant in variants.iter().filter(|v| !v.is_empty()) {
-        let path = projects.join(encode_project(variant)).join(&name);
-        if path.is_file() {
-            return Some(path);
+    if !cwd.is_empty() {
+        let direct = projects.join(encode_project(cwd)).join(&name);
+        if direct.is_file() {
+            return Some(direct);
         }
     }
-    let mut found = fs::read_dir(&projects).ok()?.flatten().map(|e| e.path().join(&name)).filter(|p| p.is_file());
-    let first = found.next()?;
-    found.next().is_none().then_some(first)
+    if let Some(table) = lookup {
+        if let Some(entry) = table.get(cli_id) {
+            if let Some(path) = entry.as_ref().filter(|p| p.is_file()) {
+                return Some(path.clone());
+            }
+            // Duplicate across multiple project dirs: try canonicalized cwd to disambiguate.
+            if !cwd.is_empty() {
+                if let Ok(real) = fs::canonicalize(cwd) {
+                    let path = projects.join(encode_project(&real.to_string_lossy())).join(&name);
+                    if path.is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+            return None;
+        }
+        return None;
+    }
+    if !cwd.is_empty() {
+        if let Ok(real) = fs::canonicalize(cwd) {
+            let path = projects.join(encode_project(&real.to_string_lossy())).join(&name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    super::transcript_cache::lookup_unique(&projects, cli_id)
 }
 
 #[cfg(unix)]
@@ -272,7 +301,7 @@ fn waiting_entries(paths: &Paths) -> Vec<String> {
     names
 }
 
-fn desktop_records(paths: &Paths) -> Vec<Value> {
+fn desktop_records(paths: &Paths) -> Vec<std::sync::Arc<Value>> {
     let Some(base) = paths.app_data.as_ref().map(|p| p.join("claude-code-sessions")) else { return vec![] };
     let mut records = Vec::new();
     for account in fs::read_dir(base).into_iter().flatten().flatten() {
@@ -282,7 +311,7 @@ fn desktop_records(paths: &Paths) -> Vec<Value> {
                 if !(name.starts_with("local_") && name.ends_with(".json")) {
                     continue;
                 }
-                if let Some(v) = fs::read(file.path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+                if let Some(v) = crate::file_cache::json(&file.path(), 2 * 1024 * 1024) {
                     records.push(v);
                 }
             }
@@ -291,15 +320,44 @@ fn desktop_records(paths: &Paths) -> Vec<Value> {
     records
 }
 
-fn session_from(paths: &Paths, raw: &Value, live: &HashMap<String, Live>) -> Option<Session> {
+fn desktop_record_by_name(paths: &Paths, filename: &str) -> Option<std::sync::Arc<Value>> {
+    let base = paths.app_data.as_ref()?.join("claude-code-sessions");
+    for account in fs::read_dir(base).into_iter().flatten().flatten() {
+        for org in fs::read_dir(account.path()).into_iter().flatten().flatten() {
+            let candidate = org.path().join(filename);
+            if let Some(v) = crate::file_cache::json(&candidate, 2 * 1024 * 1024) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn session_from_opts(
+    paths: &Paths,
+    raw: &Value,
+    live: &HashMap<String, Live>,
+    lookup: Option<&HashMap<String, Option<PathBuf>>>,
+    resolve_transcript: bool,
+) -> Option<Session> {
     let cli_id = raw["cliSessionId"].as_str().filter(|v| is_uuid(v))?.to_string();
     let id = raw["sessionId"].as_str()?.to_string();
     let cwd = raw["cwd"].as_str().or(raw["originCwd"].as_str()).unwrap_or("").to_string();
-    let transcript = find_transcript(paths, &cli_id, &cwd);
+    let archived = raw["isArchived"] == true;
+    let transcript = if resolve_transcript {
+        find_transcript_with(paths, &cli_id, &cwd, lookup)
+    } else {
+        None
+    };
+    let message_at = if resolve_transcript {
+        transcript.as_deref().map(super::activity::last_message_ms).unwrap_or(0)
+    } else {
+        0
+    };
     let spawn = &raw["spawnedFrom"];
     let id_of = |v: &Value| v.as_str().filter(|s| s.starts_with("local_")).map(String::from);
     Some(Session {
-        message_at: transcript.as_deref().map(super::activity::last_message_ms).unwrap_or(0),
+        message_at,
         transcript,
         started_by: if raw["lineageDetached"] == true { None } else { id_of(&spawn["sessionId"]) },
         forked_from: id_of(&raw["forkedFromSessionId"]),
@@ -314,7 +372,7 @@ fn session_from(paths: &Paths, raw: &Value, live: &HashMap<String, Live>) -> Opt
         title: raw["title"].as_str().unwrap_or("").into(),
         created_at: raw["createdAt"].as_u64().unwrap_or(0),
         activity_at: raw["lastActivityAt"].as_u64().unwrap_or(0),
-        archived: raw["isArchived"] == true,
+        archived,
         model: raw["model"].as_str().map(Into::into),
         permission_mode: raw["permissionMode"].as_str().map(Into::into),
         cli_version: raw["cliBinaryPin"]["version"].as_str().map(Into::into),
@@ -326,6 +384,10 @@ fn session_from(paths: &Paths, raw: &Value, live: &HashMap<String, Live>) -> Opt
         cli_id,
         cwd,
     })
+}
+
+fn session_from(paths: &Paths, raw: &Value, live: &HashMap<String, Live>) -> Option<Session> {
+    session_from_opts(paths, raw, live, None, true)
 }
 
 pub fn read_registry(paths: &Paths) -> Vec<Value> {
@@ -353,8 +415,26 @@ pub fn remember(paths: &Paths, cli_id: &str, cwd: &str, model: &str, title: &str
 }
 
 pub fn sessions(paths: &Paths, include_archived: bool) -> Vec<Session> {
+    let mut all = sessions_with_archived_meta(paths, include_archived);
+    if !include_archived {
+        all.retain(|s| !s.archived);
+    }
+    all
+}
+
+/// Scan all sessions once. When `resolve_archived` is false, archived sessions
+/// still retain cwd/group metadata for sidebar section resolution while skipping
+/// transcript lookup and JSONL tail scans.
+pub fn sessions_with_archived_meta(paths: &Paths, resolve_archived: bool) -> Vec<Session> {
     let live = live_processes(paths);
-    let mut list: Vec<Session> = desktop_records(paths).iter().filter_map(|r| session_from(paths, r, &live)).collect();
+    let lookup = super::transcript_cache::snapshot(&paths.claude_home.join("projects"));
+    let mut list: Vec<Session> = desktop_records(paths)
+        .iter()
+        .filter_map(|r| {
+            let resolve_tx = resolve_archived || r["isArchived"] != true;
+            session_from_opts(paths, r, &live, Some(&lookup), resolve_tx)
+        })
+        .collect();
     let known: std::collections::HashSet<String> = list.iter().map(|s| s.cli_id.clone()).collect();
     for entry in read_registry(paths) {
         let Some(cli_id) = entry["cliSessionId"].as_str().filter(|id| is_uuid(id) && !known.contains(*id)) else { continue };
@@ -362,12 +442,9 @@ pub fn sessions(paths: &Paths, include_archived: bool) -> Vec<Session> {
             "model":entry["model"],"title":entry["title"],"groupId":entry["groupId"],"createdAt":entry["createdAt"],"lastActivityAt":entry["createdAt"]});
         // A new session has no transcript until the CLI writes its first record.
         let fresh = crate::now_ms().saturating_sub(entry["createdAt"].as_u64().unwrap_or(0)) < 10 * 60 * 1000;
-        if let Some(session) = session_from(paths, &raw, &live).filter(|s| s.transcript.is_some() || fresh) {
+        if let Some(session) = session_from_opts(paths, &raw, &live, Some(&lookup), true).filter(|s| s.transcript.is_some() || fresh) {
             list.push(session);
         }
-    }
-    if !include_archived {
-        list.retain(|s| !s.archived);
     }
     let waiting = waiting_entries(paths);
     for session in &mut list {
@@ -383,7 +460,39 @@ pub fn resolve(paths: &Paths, id: &str) -> Result<Session, String> {
     if !valid {
         return Err("Claude 会话 ID 无效".into());
     }
-    // A phone-created `cli:` session keeps working after the desktop imports it as `local_`.
+    let live = live_processes(paths);
+    let waiting = waiting_entries(paths);
+    let finish = |mut session: Session| {
+        let uuid = session.id.trim_start_matches("local_");
+        session.waiting = waiting.iter().any(|name| name.contains(uuid));
+        session
+    };
+    if id.starts_with("local_") {
+        if let Some(raw) = desktop_record_by_name(paths, &format!("{id}.json")) {
+            if raw["sessionId"].as_str() == Some(id) {
+                if let Some(session) = session_from(paths, &raw, &live) {
+                    return Ok(finish(session));
+                }
+            }
+        }
+    } else if let Some(cli_id) = id.strip_prefix("cli:") {
+        if let Some(raw) = desktop_record_by_name(paths, &format!("local_{cli_id}.json")) {
+            if raw["cliSessionId"].as_str() == Some(cli_id) {
+                if let Some(session) = session_from(paths, &raw, &live) {
+                    return Ok(finish(session));
+                }
+            }
+        }
+        if let Some(entry) = read_registry(paths).into_iter().find(|e| e["cliSessionId"].as_str() == Some(cli_id)) {
+            let raw = json!({"sessionId":format!("cli:{cli_id}"),"cliSessionId":cli_id,"cwd":entry["cwd"],
+                "model":entry["model"],"title":entry["title"],"groupId":entry["groupId"],"createdAt":entry["createdAt"],"lastActivityAt":entry["createdAt"]});
+            let fresh = crate::now_ms().saturating_sub(entry["createdAt"].as_u64().unwrap_or(0)) < 10 * 60 * 1000;
+            if let Some(session) = session_from(paths, &raw, &live).filter(|s| s.transcript.is_some() || fresh) {
+                return Ok(finish(session));
+            }
+        }
+    }
+    // Fallback for non-standard desktop filenames where cliSessionId != filename UUID.
     let cli_id = id.strip_prefix("cli:");
     sessions(paths, true).into_iter().find(|s| s.id == id || cli_id == Some(s.cli_id.as_str()))
         .ok_or_else(|| "电脑上找不到这个 Claude 会话".into())

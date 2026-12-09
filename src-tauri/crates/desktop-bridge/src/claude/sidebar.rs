@@ -3,7 +3,6 @@
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    fs,
     path::Path,
 };
 
@@ -22,13 +21,13 @@ fn scope<'a>(prefs: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 pub fn read(app_data: Option<&Path>) -> Sidebar {
-    let Some(prefs) = app_data
-        .and_then(|dir| fs::read(dir.join("claude_desktop_config.json")).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .map(|config| config["preferences"]["epitaxyPrefs"].clone())
-    else {
+    let Some(config) = app_data.and_then(|dir| crate::file_cache::json(&dir.join("claude_desktop_config.json"), 8 * 1024 * 1024)) else {
         return Sidebar::default();
     };
+    let prefs = &config["preferences"]["epitaxyPrefs"];
+    if prefs.is_null() {
+        return Sidebar::default();
+    }
     let assignments = scope(&prefs, "dframe-group-scopes")
         .and_then(|s| s["assignments"].as_object())
         .map(|a| a.iter().filter_map(|(k, v)| Some((k.strip_prefix("code:")?.to_string(), v.as_str()?.to_string()))).collect())

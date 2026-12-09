@@ -232,16 +232,16 @@ impl IpcClient {
     /// entries share a deadline rather than imposing one timeout per row.
     pub fn passive_batch(home: &Path, threads: &[&str], mut observe: impl FnMut(&str, &Value)) -> Result<(), String> {
         #[cfg(unix)]
-        let mut client = Self::connect_with_timeout(home, Duration::from_millis(700))?;
+        let mut client = Self::connect_with_timeout(home, Duration::from_millis(250))?;
         #[cfg(not(unix))]
         let mut client = Self::connect(home)?;
-        let deadline = Instant::now() + Duration::from_millis(1200);
+        let deadline = Instant::now() + Duration::from_millis(250);
         let mut discoveries = std::collections::HashMap::new();
         let mut owners = std::collections::HashMap::new();
         for thread in threads {
             let id=Uuid::new_v4().to_string();
             client.send(&json!({"type":"request","requestId":id,"sourceClientId":client.client_id,
-                "version":1,"method":"thread-owner-discovery","timeoutMs":700,
+                "version":1,"method":"thread-owner-discovery","timeoutMs":200,
                 "params":{"hostId":"local","conversationId":thread}}))?;
             discoveries.insert(id,*thread);
         }

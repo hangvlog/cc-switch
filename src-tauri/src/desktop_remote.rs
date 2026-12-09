@@ -249,7 +249,11 @@ async fn relay(
     // Stateful commands retain the original bridge mutex and receipt ordering.
     let catalog_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let status_slots = Arc::new(tokio::sync::Semaphore::new(2));
-    let (owner_streams, claude_events) = { let bridge = bridge.lock().expect("bridge"); (bridge.owner_streams(), bridge.claude_events()) };
+    let claude_read_slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let (owner_streams, claude_events, claude_reader, bridge_enabled) = {
+        let bridge = bridge.lock().expect("bridge");
+        (bridge.owner_streams(), bridge.claude_events(), bridge.claude(), bridge.enable_flag())
+    };
     let capability_tracker = Arc::new(Mutex::new(events::CapabilityTracker::default()));
     let rehandshake = Arc::new(tokio::sync::Notify::new());
     // The relay only forwards to online mobile peers. Start each subscription
@@ -341,6 +345,20 @@ async fn relay(
                                     let _ = tauri::async_runtime::spawn_blocking(move || {
                                         let _slot = slot;
                                         if let Some(response) = reader.handle(request) { permit.send(response); }
+                                    }).await;
+                                }
+                            });
+                            continue;
+                        }
+                        if request["method"].as_str().is_some_and(clawkit_desktop_bridge::claude::Claude::is_read_only) {
+                            let claude = claude_reader.clone();
+                            let enabled = bridge_enabled.clone();
+                            let slots = claude_read_slots.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Ok(slot) = slots.acquire_owned().await {
+                                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                                        let _slot = slot;
+                                        if let Some(response) = claude.handle_read(request, &enabled) { permit.send(response); }
                                     }).await;
                                 }
                             });

@@ -17,6 +17,7 @@ mod creation;
 mod dispatch;
 #[cfg(test)]
 mod creation_tests;
+mod file_cache;
 mod file_uploads;
 mod forks;
 mod history;
@@ -128,7 +129,7 @@ pub struct Bridge {
     queue: queue::Queue,
     queue_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     attachments: attachments::Attachments,
-    claude: claude::Claude,
+    claude: std::sync::Arc<claude::Claude>,
     enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -165,7 +166,7 @@ impl Bridge {
             queue_pending,
             attachments: attachments.clone(),
             search: search::Search::open(queue_storage)?,
-            claude: claude::Claude::open(queue_storage, attachments),
+            claude: std::sync::Arc::new(claude::Claude::open(queue_storage, attachments)),
             enabled,
         })
     }
@@ -173,6 +174,8 @@ impl Bridge {
     pub fn owner_streams(&self) -> owner_stream::OwnerStreams { self.owner_streams.clone() }
 
     pub fn claude_events(&self) -> claude::ClaudeEvents { self.claude.events() }
+
+    pub fn claude(&self) -> std::sync::Arc<claude::Claude> { self.claude.clone() }
 
     pub fn catalog_reader(&self) -> CatalogReader {
         CatalogReader::new(&self.home, self.enabled.clone())

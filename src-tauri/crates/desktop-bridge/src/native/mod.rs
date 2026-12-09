@@ -44,23 +44,25 @@ pub fn read_events(home: &Path, params: Value) -> Result<Value, String> {
 }
 
 pub fn active_threads(home: &Path) -> Vec<(String, String, u64)> {
-    let Ok(value) = request(home, "clawkit/active-threads", json!({})) else {
-        return Vec::new();
-    };
-    value["threads"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            let id = row["id"].as_str()?.to_owned();
-            let status = row["status"].as_str()?;
-            if !matches!(status, "active" | "waiting") {
-                return None;
-            }
-            let ts = row["updatedAtMs"].as_u64().unwrap_or(0);
-            Some((id, status.to_owned(), ts))
-        })
-        .collect()
+    active_threads_checked(home)
+        .map(|map| map.into_iter().map(|(id, (status, ts))| (id, status, ts)).collect())
+        .unwrap_or_default()
+}
+
+pub fn active_threads_checked(home: &Path) -> Option<std::collections::HashMap<String, (String, u64)>> {
+    let value = request(home, "clawkit/active-threads", json!({})).ok()?;
+    let rows = value["threads"].as_array()?;
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        let Some(id) = row["id"].as_str() else { continue };
+        let Some(status) = row["status"].as_str() else { continue };
+        if !matches!(status, "active" | "waiting") {
+            continue;
+        }
+        let ts = row["updatedAtMs"].as_u64().unwrap_or(0);
+        map.insert(id.to_owned(), (status.to_owned(), ts));
+    }
+    Some(map)
 }
 
 pub fn project_event_outputs(batch:&mut Value,storage:&Path)->Result<(),String> {

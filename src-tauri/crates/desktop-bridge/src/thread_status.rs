@@ -55,38 +55,56 @@ pub fn read(home: &Path, params: &Value) -> Result<Value, String> {
     let mut observations=HashMap::new();
     let _=crate::ipc::IpcClient::passive_batch(home,&threads,|id,state| {observations.insert(id.to_owned(),project(state));});
     let native = crate::native::event_ready(home);
-    let pending = Mutex::new(threads.into_iter());
-    let result = Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..ids.len().min(4) {
-            scope.spawn(|| loop {
-                let Some(id) = pending.lock().unwrap().next() else { break };
-                // Renderer owns async questions and visible messages; prefer its snapshot.
-                let value = match observations.get(id) {
-                    Some(value) => value.clone(),
-                    None if native => crate::native::request(home,"thread/read",json!({"threadId":id,"includeTurns":false}))
-                        .map(|v|json!({"id":id,"status":runtime_status(&v["thread"]["status"]),"source":"engine","observedAt":crate::now_ms()}))
-                        .unwrap_or_else(|_|json!({"id":id,"status":"unknown"})),
-                    None => json!({"id":id,"status":"unknown"}),
-                };
-                result.lock().unwrap().push(value);
-            });
+    let active_map = if native {
+        crate::native::active_threads_checked(home)
+    } else {
+        None
+    };
+    let mut data = Vec::with_capacity(threads.len());
+    if let Some(active_map) = active_map {
+        let observed_at = crate::now_ms();
+        for id in threads {
+            let value = match observations.get(id) {
+                Some(value) => value.clone(),
+                None => match active_map.get(id) {
+                    Some((status, _)) => json!({"id":id,"status":status,"source":"engine","observedAt":observed_at}),
+                    None => json!({"id":id,"status":"idle","source":"engine","observedAt":observed_at}),
+                },
+            };
+            data.push(value);
         }
-    });
-    let mut data=result.into_inner().unwrap();
+    } else {
+        let pending = Mutex::new(threads.into_iter());
+        let result = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..ids.len().min(4) {
+                scope.spawn(|| loop {
+                    let Some(id) = pending.lock().unwrap().next() else { break };
+                    // Renderer owns async questions and visible messages; prefer its snapshot.
+                    let value = match observations.get(id) {
+                        Some(value) => value.clone(),
+                        None if native => crate::native::request(home,"thread/read",json!({"threadId":id,"includeTurns":false}))
+                            .map(|v|json!({"id":id,"status":runtime_status(&v["thread"]["status"]),"source":"engine","observedAt":crate::now_ms()}))
+                            .unwrap_or_else(|_|json!({"id":id,"status":"unknown"})),
+                        None => json!({"id":id,"status":"unknown"}),
+                    };
+                    result.lock().unwrap().push(value);
+                });
+            }
+        });
+        data = result.into_inner().unwrap();
+    }
     // Only catalog/engine fallbacks need the persisted read bucket. A fresh owner
     // snapshot must not be overwritten by a potentially lagging disk write.
     let mut fallback:Vec<_>=data.iter().filter(|r| r["source"]!="owner").cloned().collect();
     crate::unread::annotate(home,&mut fallback);
     for row in &mut data { if row["source"]!="owner" { if let Some(f)=fallback.iter().find(|f| f["id"]==row["id"]) {*row=f.clone();} } }
-    if let Ok(db)=crate::catalog::connection(home) {
-        for row in &mut data {
-            if row["latestReply"].is_null() {
-                let path: Result<String,_>=db.query_row("SELECT rollout_path FROM threads WHERE id=?1",[row["id"].as_str().unwrap_or_default()],|r|r.get(0));
-                if let Ok(path)=path { if let Some(summary)=crate::activity::read(home,row["id"].as_str().unwrap_or_default(),&path) {
-                    row["latestReply"]=summary["summary"].clone();
-                } }
-            }
+    for row in &mut data {
+        if row["latestReply"].is_null() {
+            let path: Result<String,_>=db.query_row("SELECT rollout_path FROM threads WHERE id=?1",[row["id"].as_str().unwrap_or_default()],|r|r.get(0));
+            if let Ok(path)=path { if let Some(summary)=crate::activity::read(home,row["id"].as_str().unwrap_or_default(),&path) {
+                row["latestReply"]=summary["summary"].clone();
+            } }
         }
     }
     data.extend(unavailable);

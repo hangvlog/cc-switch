@@ -27,6 +27,7 @@ mod projection_stream;
 mod runner;
 mod search;
 mod sidebar;
+mod transcript_cache;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -94,9 +95,15 @@ fn permission_mode(paths: &Paths, recorded: Option<&str>) -> &'static str {
 
 impl Claude {
     pub fn open(storage: &Path, attachments: crate::attachments::Attachments) -> Self {
-        // Resolving the login-shell PATH takes seconds; keep it off the RPC path.
-        std::thread::spawn(gateway::shell_path);
-        Self::with_paths(Paths::detect(storage), attachments)
+        let paths = Paths::detect(storage);
+        // Resolving the login-shell PATH and initial transcript tail timestamps
+        // can take seconds on cold start; warm both off the RPC path.
+        let warm_paths = paths.clone();
+        std::thread::spawn(move || {
+            let _ = gateway::shell_path();
+            let _ = index::sessions_with_archived_meta(&warm_paths, false);
+        });
+        Self::with_paths(paths, attachments)
     }
 
     pub fn with_paths(paths: Paths, attachments: crate::attachments::Attachments) -> Self {
@@ -210,13 +217,42 @@ impl Claude {
         })
     }
 
+    pub fn is_read_only(method: &str) -> bool {
+        matches!(method, "claude/status" | "claude/thread/list" | "claude/thread/read")
+    }
+
+    pub fn handle_read(&self, request: Value, enabled: &std::sync::atomic::AtomicBool) -> Option<Value> {
+        let method = request["method"].as_str()?;
+        if !Self::is_read_only(method) {
+            return None;
+        }
+        let id = request.get("id")?.clone();
+        if !(id.is_string() || id.is_i64() || id.is_u64()) {
+            return None;
+        }
+        let result = if !enabled.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("远程连接已关闭".into())
+        } else {
+            self.dispatch(method, &request["params"])
+        };
+        Some(match result {
+            Ok(value) => json!({"id":id,"result":value}),
+            Err(message) => json!({"id":id,"error":{"code":-32001,"message":message,"data":{"notSent":false}}}),
+        })
+    }
+
     fn list(&self, params: &Value) -> Result<Value, String> {
         let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
-        let sessions = index::sessions(&self.paths, params["includeArchived"] == true);
-        let projects = sidebar::project_cwds(&sessions);
+        let include_archived = params["includeArchived"] == true;
+        let all_sessions = index::sessions_with_archived_meta(&self.paths, include_archived);
         let mut layout = sidebar::read(self.paths.app_data.as_deref());
-        let all_sessions = if params["includeArchived"] == true { None } else { Some(index::sessions(&self.paths, true)) };
-        layout.enrich_sections(all_sessions.as_deref().unwrap_or(&sessions));
+        layout.enrich_sections(&all_sessions);
+        let sessions: Vec<index::Session> = if include_archived {
+            all_sessions
+        } else {
+            all_sessions.into_iter().filter(|s| !s.archived).collect()
+        };
+        let projects = sidebar::project_cwds(&sessions);
         let known: std::collections::HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
         let parents: std::collections::HashMap<&str, &str> = sessions.iter()
             .filter_map(|s| Some((s.id.as_str(), s.started_by.as_deref().filter(|p| *p != s.id && known.contains(p))?)))

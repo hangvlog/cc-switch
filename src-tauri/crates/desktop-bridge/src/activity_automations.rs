@@ -3,23 +3,21 @@
 use base64::Engine;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
-use std::{collections::HashSet, io::Read, path::Path};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
-fn json_file(path: &Path) -> Option<Value> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 8 * 1024 * 1024 { return None; }
-    serde_json::from_slice(&bytes).ok()
+fn json_file(path: &Path) -> Option<Arc<Value>> {
+    crate::file_cache::json(path, 8 * 1024 * 1024)
 }
 
 // Mirrors SF/wF: legacy rows are visible before migration and during migration.
 fn scope(home: &Path) -> (bool, Option<String>, Option<String>, Option<String>) {
-    let state = json_file(&home.join(".codex-global-state.json")).unwrap_or(Value::Null);
+    let state = json_file(&home.join(".codex-global-state.json"));
+    let state = state.as_deref().unwrap_or(&Value::Null);
     let Some(installation) = state["electron-automations-installation-id"].as_str() else {
         return (true, None, None, None);
     };
-    let auth = json_file(&home.join("auth.json")).unwrap_or(Value::Null);
+    let auth = json_file(&home.join("auth.json"));
+    let auth = auth.as_deref().unwrap_or(&Value::Null);
     let principal = auth["tokens"]["access_token"].as_str().and_then(|token| token.split('.').nth(1))
         .and_then(|part| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part).ok())
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).unwrap_or(Value::Null);

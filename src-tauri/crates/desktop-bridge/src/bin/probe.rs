@@ -81,6 +81,20 @@ fn main() -> Result<(), String> {
         println!("{}", bridge.handle(request).ok_or("Request ID required")?);
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("--requests") {
+        use std::io::{BufRead, Write};
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        for line in std::io::stdin().lock().lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            if line.trim().is_empty() { continue; }
+            let request: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            let response = bridge.handle(request).ok_or("Request ID required")?;
+            writeln!(out, "{response}").map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
     if let Some(thread) = std::env::args().nth(1) {
         let result = bridge.dispatch("desktop/thread/read", &json!({"threadId":thread}))?;
         println!(

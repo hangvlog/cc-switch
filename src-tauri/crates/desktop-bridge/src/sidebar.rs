@@ -1,23 +1,10 @@
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::io::Read;
 use std::path::Path;
 
 /// Read only the desktop's project assignments. Never send the global state file.
 pub fn assign_projects(home: &Path, threads: &mut [Value], projects: &[Value]) {
-    let state = std::fs::File::open(home.join(".codex-global-state.json"))
-        .ok()
-        .and_then(|file| {
-            let mut bytes = Vec::new();
-            file.take(8 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            if bytes.len() > 8 * 1024 * 1024 {
-                return None;
-            }
-            serde_json::from_slice::<Value>(&bytes).ok()
-        });
-    let Some(state) = state else { return };
+    let Some(state) = crate::file_cache::json(&home.join(".codex-global-state.json"), 8 * 1024 * 1024) else { return };
     let host = format!("local:{}", home.display());
     let migrated = &state["app-server-project-id-by-legacy-project-id-by-host"][&host];
     let atoms = &state["electron-persisted-atom-state"];
@@ -72,11 +59,8 @@ pub fn projects(connection: &Connection) -> Result<Vec<Value>, String> {
 
 /// Versioned preferences only; never export arbitrary persisted atoms.
 pub fn activity_options(home: &Path) -> Value {
-    let state=std::fs::File::open(home.join(".codex-global-state.json")).ok().and_then(|file| {
-        let mut bytes=Vec::new(); file.take(8*1024*1024+1).read_to_end(&mut bytes).ok()?;
-        if bytes.len()>8*1024*1024 {return None;} serde_json::from_slice::<Value>(&bytes).ok()
-    }).unwrap_or(Value::Null);
-    let atoms=&state["electron-persisted-atom-state"];
+    let state = crate::file_cache::json(&home.join(".codex-global-state.json"), 8 * 1024 * 1024);
+    let atoms = state.as_deref().map_or(&Value::Null, |v| &v["electron-persisted-atom-state"]);
     json!({"showPriority":atoms["sidebar-priority-show-priority-v1"]!=false,
         "showPinned":atoms["sidebar-priority-show-pinned-v1"]==true,
         "showScheduled":atoms["sidebar-priority-show-scheduled-v1"]==true})
