@@ -12,5 +12,6 @@ fn main() {
             .compile("claude_permission_selector");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
     }
 }

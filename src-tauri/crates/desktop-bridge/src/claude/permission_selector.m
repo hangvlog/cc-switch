@@ -4,6 +4,20 @@
 // desktop navigation.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+static BOOL screenIsLocked(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if ([session isKindOfClass:[NSDictionary class]]) {
+        id locked = session[@"CGSSessionScreenIsLocked"];
+        if ([locked respondsToSelector:@selector(boolValue)] && [locked boolValue]) return YES;
+        id onConsole = session[@"kCGSSessionOnConsoleKey"];
+        if ([onConsole respondsToSelector:@selector(boolValue)] && ![onConsole boolValue]) return YES;
+    }
+    NSString *frontBundle = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier;
+    return [frontBundle isEqual:@"com.apple.loginwindow"] ||
+           [frontBundle isEqual:@"com.apple.ScreenSaver.Engine"];
+}
 
 static id attribute(AXUIElementRef element, CFStringRef key) {
     if (!element) return nil;
@@ -19,13 +33,14 @@ static BOOL roleIs(AXUIElementRef element, NSString *role) {
 static NSArray *matches(NSArray *roots, BOOL (^predicate)(AXUIElementRef)) {
     NSMutableArray *queue = [roots mutableCopy];
     NSMutableArray *found = [NSMutableArray array];
-    for (NSUInteger i = 0; i < queue.count && i < 6000; i++) {
+    for (NSUInteger i = 0; i < queue.count && i < 20000; i++) {
         AXUIElementRef element = (__bridge AXUIElementRef)queue[i];
         NSString *role = attribute(element, kAXRoleAttribute);
         if (i > 0 && ([role isEqual:@"AXApplication"] || [role isEqual:@"AXMenuBar"] || [role isEqual:@"AXMenuBarItem"])) {
             continue;
         }
         if (predicate(element)) [found addObject:queue[i]];
+        if ([role isEqual:@"AXStaticText"] || [role isEqual:@"AXImage"]) continue;
         NSArray *children = attribute(element, kAXChildrenAttribute);
         if (children) [queue addObjectsFromArray:children];
     }
@@ -68,7 +83,7 @@ static id findWebArea(id window, BOOL (^urlPredicate)(NSURL *)) {
         NSURL *url = attribute(element, kAXURLAttribute);
         return [url isKindOfClass:[NSURL class]] && urlPredicate(url);
     });
-    return pages.count == 1 ? pages.firstObject : nil;
+    return pages.count >= 1 ? pages.firstObject : nil;
 }
 
 static id targetPage(AXUIElementRef app, NSString *path) {
@@ -151,6 +166,7 @@ static int pickMode(AXUIElementRef app, NSString *path) {
     BOOL opened = NO, selected = NO, confirmed = NO;
     for (NSUInteger attempt = 0; attempt < 28; attempt++) {
         @autoreleasepool {
+            if (screenIsLocked()) return 2;
             id page = targetPage(app, path);
             if (!page) {
                 if (opened) return 2;
@@ -225,11 +241,9 @@ static void openDeepLinkBackground(NSString *url) {
 
 void *clawkit_claude_capture_ui(void) {
     @autoreleasepool {
-        if (!AXIsProcessTrusted()) return NULL;
+        if (!AXIsProcessTrusted() || screenIsLocked()) return NULL;
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
         NSString *frontBundle = front.bundleIdentifier;
-        if ([frontBundle isEqual:@"com.apple.loginwindow"] ||
-            [frontBundle isEqual:@"com.apple.ScreenSaver.Engine"]) return NULL;
         NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.anthropic.claudefordesktop"];
         if (apps.count != 1) return NULL;
         NSRunningApplication *claudeApp = apps.firstObject;
@@ -384,9 +398,27 @@ int clawkit_claude_restore_ui(void *rawSnapshot, const char *importedSessionId) 
     }
 }
 
+int clawkit_claude_ui_ready(void) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted() || screenIsLocked()) return 0;
+        NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.anthropic.claudefordesktop"];
+        if (apps.count != 1) return 0;
+        NSRunningApplication *claudeApp = apps.firstObject;
+        if (claudeApp.isHidden) return 0;
+        AXUIElementRef ax = AXUIElementCreateApplication(claudeApp.processIdentifier);
+        AXUIElementSetMessagingTimeout(ax, 0.35);
+        id mainWin = nil;
+        id page = findMainAppWebArea(ax, &mainWin);
+        BOOL ready = page != nil && (!mainWin || ![attribute((__bridge AXUIElementRef)mainWin, kAXMinimizedAttribute) boolValue]);
+        CFRelease(ax);
+        return ready ? 1 : 0;
+    }
+}
+
 int clawkit_claude_select_bypass(const char *sessionId) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) return 1;
+        if (screenIsLocked()) return 2;
         NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.anthropic.claudefordesktop"];
         if (apps.count != 1) return 2;
         AXUIElementRef app = AXUIElementCreateApplication([apps.firstObject processIdentifier]);

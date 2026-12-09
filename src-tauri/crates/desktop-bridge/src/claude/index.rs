@@ -10,7 +10,6 @@ use std::{
 #[cfg(unix)]
 use std::io;
 
-#[cfg(not(unix))]
 const MAX_REGISTRY: usize = 200;
 
 #[derive(Clone, Debug)]
@@ -399,8 +398,7 @@ pub fn read_registry(paths: &Paths) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Track non-unix phone-created sessions until Claude Desktop imports them.
-#[cfg(not(unix))]
+/// Track phone-created CLI sessions until Claude Desktop imports them.
 pub fn remember(paths: &Paths, cli_id: &str, cwd: &str, model: &str, title: &str, group_id: Option<&str>) -> Result<(), String> {
     let mut entries = read_registry(paths);
     entries.retain(|e| e["cliSessionId"] != cli_id);

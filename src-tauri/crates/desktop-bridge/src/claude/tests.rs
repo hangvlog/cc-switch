@@ -630,3 +630,159 @@ fn prioritizes_waiting_and_busy_sessions_ahead_of_newer_idle_sessions() {
     assert_eq!(full_ids[1], busy_id);
     assert_eq!(full_ids[2], newer_id);
 }
+
+#[test]
+fn locked_mac_creates_headless_bypass_session_preserves_group_and_reconciles_on_unlock() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let mut f = fixture();
+    let cfg = f.root.path().join("Claude-3p/claude_desktop_config.json");
+    fs::write(&cfg, json!({"preferences":{
+        "bypassPermissionsOptInByAccount":{"acct":true},
+        "epitaxyPrefs":{
+            "dframe-code-sections":{"s":{"sections":[{"id":"cg-1","kind":"manual","name":"项目大杂烩","order":0}]}},
+            "dframe-group-scopes":{"s":{"assignments":{format!("code:{LOCAL_ID}"):"cg-1"}}}
+        }
+    }}).to_string()).unwrap();
+    fs::write(
+        f.root.path().join("claude-home/settings.json"),
+        json!({"crossSessionInbound":"accept","permissions":{"defaultMode":"bypassPermissions"}}).to_string(),
+    ).unwrap();
+
+    let args_log = f.root.path().join("headless-args.log");
+    let tx_dir = f.root.path().join("claude-home/projects").join(index::encode_project(&f.cwd));
+    let cli = f.root.path().join("headless-cli");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" > "{log}"
+sid=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ]; then sid="$a"; fi
+  prev="$a"
+done
+read line
+printf '%s\n' "$line" >> "{tx_dir}/${{sid}}.jsonl"
+echo '{{"type":"assistant","uuid":"a-lock","parent_tool_use_id":null,"message":{{"role":"assistant","content":[{{"type":"text","text":"locked ok"}}]}}}}'
+echo '{{"type":"result","is_error":false,"duration_ms":5,"total_cost_usd":0,"result":"ok"}}'
+"#,
+        log = args_log.display(),
+        tx_dir = tx_dir.display(),
+    );
+    fs::write(&cli, script).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    f.claude.paths.cli_override = Some(cli);
+
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let unlocked_probe = unlocked.clone();
+    f.claude.set_ui_ready(Arc::new(move || unlocked_probe.load(Ordering::SeqCst)));
+
+    let adopt_calls = Arc::new(AtomicUsize::new(0));
+    let adopt_count = adopt_calls.clone();
+    let app_dir = f.root.path().join("Claude-3p");
+    let cfg_clone = cfg.clone();
+    let cwd_clone = f.cwd.clone();
+    f.claude.set_adopter(Arc::new(move |sid| {
+        adopt_count.fetch_add(1, Ordering::SeqCst);
+        let local = format!("local_{sid}");
+        fs::write(
+            app_dir.join(format!("claude-code-sessions/acct/org/{local}.json")),
+            json!({"sessionId":local,"cliSessionId":sid,"cwd":cwd_clone,"title":"锁屏测试",
+                "createdAt":1_793_347_500_000u64,"lastActivityAt":1_793_347_500_000u64,
+                "isArchived":false,"model":"claude-fable-5","permissionMode":"bypassPermissions"}).to_string(),
+        ).unwrap();
+        let mut c: Value = serde_json::from_slice(&fs::read(&cfg_clone).unwrap()).unwrap();
+        c["preferences"]["epitaxyPrefs"]["dframe-group-scopes"]["s"]["assignments"][format!("code:{local}")] = json!("cg-1");
+        fs::write(&cfg_clone, c.to_string()).unwrap();
+        Ok(())
+    }));
+
+    let events = f.claude.events();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let params = json!({"cwd":f.cwd,"groupId":"cg-1","requestId":sid,"text":"锁屏时发出的任务"});
+    let receipt = f.claude.dispatch("claude/thread/create", &params).unwrap();
+    assert_eq!(receipt["threadId"], format!("cli:{sid}"));
+    assert_eq!(receipt["groupId"], "cg-1");
+    assert_eq!(receipt["accepted"], true);
+    assert_eq!(adopt_calls.load(Ordering::SeqCst), 0, "must not touch Claude Desktop UI while screen is locked");
+
+    // Idempotent retry with the same requestId returns the same receipt without creating a duplicate.
+    let retry = f.claude.dispatch("claude/thread/create", &params).unwrap();
+    assert_eq!(retry, receipt);
+
+    let mut seen = Vec::new();
+    let done = wait_for(&events, &mut seen, "completed");
+    assert_eq!(done["params"]["status"], "completed");
+    let recorded_args = fs::read_to_string(&args_log).unwrap();
+    assert!(recorded_args.contains("--permission-mode bypassPermissions"), "args={recorded_args}");
+    assert!(recorded_args.contains("--name"), "args={recorded_args}");
+
+    // Group stays preserved on list/read while Mac is still locked.
+    let list = f.claude.dispatch("claude/thread/list", &json!({})).unwrap();
+    let created_row = list["data"].as_array().unwrap().iter().find(|t| t["cliSessionId"] == sid).unwrap();
+    assert_eq!(created_row["groupId"], "cg-1");
+
+    // Reconciler while still locked does not invoke adopter and keeps task queued.
+    assert!(f.claude.reconcile_pending_once());
+    assert_eq!(adopt_calls.load(Ordering::SeqCst), 0);
+
+    // Once Mac unlocks, reconciler imports into Claude Desktop and clears pending queue.
+    unlocked.store(true, Ordering::SeqCst);
+    assert!(!f.claude.reconcile_pending_once());
+    assert_eq!(adopt_calls.load(Ordering::SeqCst), 1);
+    let import_evt = wait_for(&events, &mut seen, "desktopImport");
+    assert_eq!(import_evt["params"]["threadId"], format!("local_{sid}"));
+    assert_eq!(import_evt["params"]["groupId"], "cg-1");
+
+    // Reading by the original cli:<sid> id now exposes canonicalId = local_<sid>.
+    let read = f.claude.dispatch("claude/thread/read", &json!({"threadId":format!("cli:{sid}")})).unwrap();
+    assert_eq!(read["thread"]["id"], format!("cli:{sid}"));
+    assert_eq!(read["thread"]["canonicalId"], format!("local_{sid}"));
+    assert_eq!(read["thread"]["groupId"], "cg-1");
+}
+
+#[test]
+fn claude_handle_request_reports_accurate_not_sent_and_desktop_queue_items() {
+    use std::sync::atomic::AtomicBool;
+
+    let f = fixture();
+    let enabled = AtomicBool::new(true);
+    let bad_id = uuid::Uuid::new_v4().to_string();
+    let err_resp = f.claude.handle_request(
+        json!({"id":"r1","method":"claude/thread/create","params":{"cwd":"/no/such/dir","requestId":bad_id,"text":"hi"}}),
+        &enabled,
+    ).unwrap();
+    assert_eq!(err_resp["error"]["data"]["notSent"], true);
+
+    // Verify desktop.queue exposes queued follow-ups with cancel support.
+    let cli = f.root.path().join("slow-queue-cli");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  echo '{"type":"system","subtype":"init","session_id":"S"}'
+  sleep 0.35
+  echo '{"type":"assistant","uuid":"a1","parent_tool_use_id":null,"message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}'
+  echo '{"type":"result","is_error":false,"duration_ms":5,"total_cost_usd":0,"result":"ok"}'
+done
+"#;
+    fs::write(&cli, script).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut f = fixture();
+    f.claude.paths.cli_override = Some(cli);
+
+    let r1 = uuid::Uuid::new_v4().to_string();
+    let r2 = uuid::Uuid::new_v4().to_string();
+    f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":r1,"text":"first"})).unwrap();
+    f.claude.dispatch("claude/turn/start", &json!({"threadId":LOCAL_ID,"requestId":r2,"text":"queued msg"})).unwrap();
+
+    let read = f.claude.dispatch("claude/thread/read", &json!({"threadId":LOCAL_ID})).unwrap();
+    let queue = read["thread"]["desktop"]["queue"].as_array().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0]["id"], r2);
+    assert_eq!(queue[0]["text"], "queued msg");
+    assert_eq!(queue[0]["status"], "queued");
+
+    let cancel = f.claude.dispatch("claude/queue/cancel", &json!({"threadId":LOCAL_ID,"requestId":r2})).unwrap();
+    assert_eq!(cancel["cancelled"], true);
+    let after = f.claude.dispatch("claude/thread/read", &json!({"threadId":LOCAL_ID})).unwrap();
+    assert!(after["thread"]["desktop"]["queue"].as_array().unwrap().is_empty());
+}

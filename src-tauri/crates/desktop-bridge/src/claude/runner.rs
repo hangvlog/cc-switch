@@ -79,6 +79,17 @@ impl Running {
     pub fn queued_len(&self) -> usize {
         self.state.lock().map(|s| s.queued.len()).unwrap_or(0)
     }
+    pub fn queued_items(&self) -> Vec<Value> {
+        let Ok(state) = self.state.lock() else { return Vec::new() };
+        state.queued.iter().map(|m| json!({
+            "id": m.request_id,
+            "text": m.text,
+            "status": "queued",
+            "imageCount": m.image_ids.len(),
+            "fileCount": 0,
+            "createdAt": m.created_at,
+        })).collect()
+    }
     pub fn pending_messages(&self) -> Vec<QueuedMessage> {
         let Ok(state) = self.state.lock() else { return Vec::new() };
         let mut out = Vec::with_capacity(state.queued.len() + usize::from(state.active_message.is_some()));

@@ -202,5 +202,14 @@ Claude Code CLI（如 `2.1.335`）对所有经本地 UDS 收件箱投递的消�
 - **Claude Desktop 18.35363.2 辅助功能兼容**：补充紧凑/新版权限触发标签（`Bypass`、`Accept`、`Skip`、`Skip all approvals`、`Manually approve`、`Automatically approve`、`Don't ask`）与分组菜单文案（`Move to group`、`Move to folder`），放宽侧栏更多按钮角色与 `Recents` 容器层级匹配，兼容模型名 `[1m]` 后缀。
 - **Windows 自动收录**：Windows 端首轮 CLI 进程退出后恢复通过 `claude://resume` 导入 Claude Desktop，避免手机新建会话长期滞留在桌面端外。
 
+### 锁屏无感新建与后台自动收录、全链路并发与容错修复（3.20.29）
+
+针对手机端在 Mac 锁屏、Claude 窗口隐藏/最小化/分屏或后台服务并发期间新建与续发 Claude 会话的一系列缺陷，重构了新建双路径与并发调度：
+
+- **锁屏/无 UI 自动双路径与后台同步器（`pending_sync.rs`）**：通过 CoreGraphics `CGSessionCopyCurrentDictionary()` + AX 快速检测（`<20ms`）判断 Mac 是否解锁且 Claude 窗口可访问。UI 就绪时走原生即时导入；锁屏、窗口隐藏/最小化或无辅助功能权限时不再直接报错或遗留空壳孤儿会话，立即以官方 CLI（`--session-id`、`--name`、`--permission-mode bypassPermissions`）执行首轮并持久化登记到 `claude-native.sqlite` 的 `pending_sync` 表（同时通过 `group_overlays` 立即保留目标侧边栏分组归属）。后台由 `Condvar` 挂起（空队列零 CPU）的同步器在会话空闲且 Mac 解锁后自动完成 `claude://resume` 导入、Bypass 权限恢复、目标分组迁移与 `UiGuard` 现场还原，并推送 `claude/event`（`kind: "desktopImport"`）通知手机端无感升级 `cli:<uuid>` → `local_<uuid>`。
+- **消除 `claude/*` 阻塞全局桥接锁**：`desktop_remote.rs` 将全部 `claude/*` RPC 移出全局 `bridge.lock()`，改为专用 `claude_read_slots` / `claude_write_slots` 并发执行，彻底避免耗时 `claude/thread/create` 阻塞 `initialize` 握手或 Codex RPC 导致手机 12 秒超时断连。
+- **辅助功能与容错加固**：`permission_selector.m` / `sidebar_mover.m` 新增锁屏秒退、支持多标签/分屏窗口（`pages.count >= 1`）、BFS 节点上限提升至 20000 并跳过静态文本/图片叶节点；分组迁移失败降级入队后台补齐而不中断消息投递；模型 `[1m]` 后缀对称归一化；UDS 写入 socket 过期时若原进程已退出自动平滑回退 CLI `--resume`；`claude/*` 错误准确返回 `data.notSent`，并补齐 `desktop.queue` 结构化排队列表与 `canonicalId` 字段。
+
+
 
 

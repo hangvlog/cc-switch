@@ -17,6 +17,8 @@ mod native_create;
 #[cfg(unix)]
 mod native_approval;
 #[cfg(unix)]
+mod pending_sync;
+#[cfg(unix)]
 pub use native_approval::maybe_run_hook;
 mod index;
 mod projection;
@@ -57,6 +59,8 @@ impl ClaudeEvents {
 }
 
 type Adopter = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+#[cfg(unix)]
+type UiReady = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub struct Claude {
     paths: Paths,
@@ -66,7 +70,11 @@ pub struct Claude {
     search: search::Search,
     adopter: Adopter,
     #[cfg(unix)]
-    create_lock: Mutex<()>,
+    ui_ready: UiReady,
+    #[cfg(unix)]
+    create_lock: Arc<Mutex<()>>,
+    #[cfg(unix)]
+    sync_wake: Arc<pending_sync::WakeSignal>,
 }
 
 fn request_id(params: &Value) -> Result<&str, String> {
@@ -100,14 +108,33 @@ impl Claude {
             let _ = gateway::shell_path();
             let _ = index::sessions_with_archived_meta(&warm_paths, false);
         });
-        Self::with_paths(paths, attachments)
+        let claude = Self::with_paths(paths, attachments);
+        #[cfg(unix)]
+        pending_sync::spawn_reconciler(
+            claude.paths.clone(),
+            claude.turns.clone(),
+            claude.events.clone(),
+            claude.create_lock.clone(),
+            claude.adopter.clone(),
+            claude.ui_ready.clone(),
+            claude.sync_wake.clone(),
+        );
+        claude
     }
 
     pub fn with_paths(paths: Paths, attachments: crate::attachments::Attachments) -> Self {
+        #[cfg(target_os = "macos")]
+        let default_ui_ready: UiReady = Arc::new(native_mode::ui_ready);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let default_ui_ready: UiReady = Arc::new(|| false);
         Self {
             paths, attachments, events: ClaudeEvents::default(), turns: runner::Turns::default(), search: search::Search::default(),
             #[cfg(unix)]
-            create_lock: Mutex::new(()),
+            ui_ready: default_ui_ready,
+            #[cfg(unix)]
+            create_lock: Arc::new(Mutex::new(())),
+            #[cfg(unix)]
+            sync_wake: Arc::new(pending_sync::WakeSignal::default()),
             adopter: std::sync::Arc::new(adopt::open),
         }
     }
@@ -205,6 +232,7 @@ impl Claude {
                 "canSteer":desktop_busy || can_queue,
                 "canQueue":can_queue,
                 "queuedCount":running.as_ref().map(|r| r.queued_len()).unwrap_or(0),
+                "queue":running.as_ref().map(|r| r.queued_items()).unwrap_or_default(),
                 "deliversToDesktop":desktop.is_some(),
                 "activeTurnId":active_turn,
                 "approvals":approvals,
@@ -218,9 +246,41 @@ impl Claude {
         matches!(method, "claude/status" | "claude/thread/list" | "claude/thread/read")
     }
 
-    pub fn handle_read(&self, request: Value, enabled: &std::sync::atomic::AtomicBool) -> Option<Value> {
+    pub fn is_claude_method(method: &str) -> bool {
+        method.starts_with("claude/")
+    }
+
+    pub fn request_not_sent(&self, method: &str, params: &Value) -> bool {
+        let Some(req_id) = params["requestId"].as_str().filter(|id| index::is_uuid(id)) else {
+            return true;
+        };
+        if self.turns.receipt(req_id).is_some() {
+            return false;
+        }
+        match method {
+            "claude/thread/create" => {
+                #[cfg(unix)]
+                { native_create::delivery_not_sent(&self.paths, req_id) }
+                #[cfg(not(unix))]
+                { !index::read_registry(&self.paths).iter().any(|e| e["cliSessionId"] == req_id) }
+            }
+            "claude/turn/start" => {
+                let Some(thread_id) = params["threadId"].as_str() else { return true; };
+                let Ok(session) = index::resolve(&self.paths, thread_id) else { return true; };
+                if let Some(running) = self.turns.running(&session.cli_id) {
+                    if running.pending_messages().iter().any(|m| m.request_id == req_id) {
+                        return false;
+                    }
+                }
+                !session.transcript.as_deref().is_some_and(|t| inbox::recorded(t, req_id))
+            }
+            _ => false,
+        }
+    }
+
+    pub fn handle_request(&self, request: Value, enabled: &std::sync::atomic::AtomicBool) -> Option<Value> {
         let method = request["method"].as_str()?;
-        if !Self::is_read_only(method) {
+        if !Self::is_claude_method(method) {
             return None;
         }
         let id = request.get("id")?.clone();
@@ -234,8 +294,19 @@ impl Claude {
         };
         Some(match result {
             Ok(value) => json!({"id":id,"result":value}),
-            Err(message) => json!({"id":id,"error":{"code":-32001,"message":message,"data":{"notSent":false}}}),
+            Err(message) => {
+                let not_sent = self.request_not_sent(method, &request["params"]);
+                json!({"id":id,"error":{"code":-32001,"message":message,"data":{"notSent":not_sent}}})
+            }
         })
+    }
+
+    pub fn handle_read(&self, request: Value, enabled: &std::sync::atomic::AtomicBool) -> Option<Value> {
+        let method = request["method"].as_str()?;
+        if !Self::is_read_only(method) {
+            return None;
+        }
+        self.handle_request(request, enabled)
     }
 
     fn list(&self, params: &Value) -> Result<Value, String> {
@@ -254,12 +325,22 @@ impl Claude {
         let parents: std::collections::HashMap<&str, &str> = sessions.iter()
             .filter_map(|s| Some((s.id.as_str(), s.started_by.as_deref().filter(|p| *p != s.id && known.contains(p))?)))
             .collect();
+        #[cfg(unix)]
+        let pending_groups = pending_sync::group_overlays(&self.paths);
         let mut ranked: Vec<(u8, u64, &str, Value)> = sessions.iter().map(|s| {
             let mut summary = self.summary(s, None);
             summary["parentId"] = json!(parents.get(s.id.as_str()));
             summary["forkedFrom"] = json!(s.forked_from);
             summary["lineage"] = json!(s.lineage);
-            summary["groupId"] = json!(layout.resolved_group(&s.id, &parents).or_else(|| s.group_id.clone()));
+            let group_id = layout.resolved_group(&s.id, &parents)
+                .or_else(|| {
+                    #[cfg(unix)]
+                    { pending_groups.get(&s.id).cloned() }
+                    #[cfg(not(unix))]
+                    { None }
+                })
+                .or_else(|| s.group_id.clone());
+            summary["groupId"] = json!(group_id);
             summary["pinned"] = json!(layout.pinned.contains(&s.id));
             let waiting = summary["desktop"]["waitingOnDesktop"] == true
                 || summary["desktop"]["approvals"].as_array().is_some_and(|a| !a.is_empty());
@@ -330,9 +411,19 @@ impl Claude {
         }
         let layout = sidebar::read(self.paths.app_data.as_deref());
         let mut thread = self.summary(&session, None);
-        // After the desktop imports a phone-created session, keep the id the phone asked for.
+        // After the desktop imports a phone-created session, keep the id the phone asked for,
+        // and expose `canonicalId` so newer mobile clients can upgrade `cli:` -> `local_` cleanly.
         thread["id"] = json!(params["threadId"]);
-        thread["groupId"] = json!(layout.assignments.get(&session.id).cloned().or_else(|| session.group_id.clone()));
+        thread["canonicalId"] = json!(session.id);
+        let group_id = layout.assignments.get(&session.id).cloned()
+            .or_else(|| {
+                #[cfg(unix)]
+                { pending_sync::group_overlays(&self.paths).get(&session.id).cloned() }
+                #[cfg(not(unix))]
+                { None }
+            })
+            .or_else(|| session.group_id.clone());
+        thread["groupId"] = json!(group_id);
         thread["preview"] = json!(projection.preview);
         thread["turns"] = Value::Array(projection.turns);
         thread["totalTurns"] = json!(projection.total_turns);
@@ -370,7 +461,20 @@ impl Claude {
             return Err("电脑上没有这个会话的记录".into());
         }
         if let Some(live) = session.live.as_ref() {
-            return self.deliver(&session, live, id, &message.peer_text()?);
+            match self.deliver(&session, live, id, &message.peer_text()?) {
+                Ok(receipt) => return Ok(receipt),
+                Err(err) => {
+                    // If the desktop worker exited while we tried to connect to its stale socket,
+                    // fall through cleanly to CLI `--resume` instead of failing the user's send.
+                    let still_live = index::resolve(&self.paths, &session.id)
+                        .ok()
+                        .and_then(|s| s.live)
+                        .is_some();
+                    if still_live || !err.contains("无法连接") {
+                        return Err(err);
+                    }
+                }
+            }
         }
         let gateway = gateway::gateway(&self.paths)?;
         let model = gateway.select_model(None, session.model.as_deref())?;
@@ -448,7 +552,32 @@ impl Claude {
         let model = gateway.select_model(explicit, previous)?;
         #[cfg(unix)]
         {
-            self.create_native(id, cwd, target_group, &message, &gateway, &model)
+            if index::read_registry(&self.paths).iter().any(|e| e["cliSessionId"] == id) {
+                return self.create_headless(id, cwd, target_group, &message, &gateway, &model);
+            }
+            let has_native_state = native_approval::owns(&self.paths, id, cwd)
+                || index::imported_session(&self.paths, id)?.is_some()
+                || index::creation_writer(&self.paths, id)?.is_some();
+            if has_native_state {
+                return self.create_native(id, cwd, target_group, &message, &gateway, &model);
+            }
+            if let Some(receipt) = self.turns.receipt(id) {
+                return Ok(receipt);
+            }
+            #[cfg(target_os = "macos")]
+            let use_native = native_mode::can_native_create(
+                &self.paths,
+                cwd,
+                target_group.is_some(),
+                (self.ui_ready)(),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let use_native = (self.ui_ready)();
+            if use_native {
+                self.create_native(id, cwd, target_group, &message, &gateway, &model)
+            } else {
+                self.create_headless(id, cwd, target_group, &message, &gateway, &model)
+            }
         }
         #[cfg(not(unix))]
         {
@@ -495,5 +624,22 @@ impl Claude {
     #[cfg(test)]
     fn set_adopter(&mut self, adopter: Adopter) {
         self.adopter = adopter;
+    }
+
+    #[cfg(all(test, unix))]
+    fn set_ui_ready(&mut self, ui_ready: UiReady) {
+        self.ui_ready = ui_ready;
+    }
+
+    #[cfg(all(test, unix))]
+    fn reconcile_pending_once(&self) -> bool {
+        pending_sync::reconcile_pass(
+            &self.paths,
+            &self.turns,
+            &self.events,
+            &self.create_lock,
+            &self.adopter,
+            &self.ui_ready,
+        )
     }
 }

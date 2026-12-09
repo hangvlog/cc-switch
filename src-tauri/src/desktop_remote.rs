@@ -250,6 +250,7 @@ async fn relay(
     let catalog_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let status_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let claude_read_slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let claude_write_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let (owner_streams, claude_events, claude_reader, bridge_enabled) = {
         let bridge = bridge.lock().expect("bridge");
         (bridge.owner_streams(), bridge.claude_events(), bridge.claude(), bridge.enable_flag())
@@ -350,15 +351,18 @@ async fn relay(
                             });
                             continue;
                         }
-                        if request["method"].as_str().is_some_and(clawkit_desktop_bridge::claude::Claude::is_read_only) {
+                        if request["method"].as_str().is_some_and(clawkit_desktop_bridge::claude::Claude::is_claude_method) {
                             let claude = claude_reader.clone();
                             let enabled = bridge_enabled.clone();
-                            let slots = claude_read_slots.clone();
+                            let is_read = request["method"]
+                                .as_str()
+                                .is_some_and(clawkit_desktop_bridge::claude::Claude::is_read_only);
+                            let slots = if is_read { claude_read_slots.clone() } else { claude_write_slots.clone() };
                             tauri::async_runtime::spawn(async move {
                                 if let Ok(slot) = slots.acquire_owned().await {
                                     let _ = tauri::async_runtime::spawn_blocking(move || {
                                         let _slot = slot;
-                                        if let Some(response) = claude.handle_read(request, &enabled) { permit.send(response); }
+                                        if let Some(response) = claude.handle_request(request, &enabled) { permit.send(response); }
                                     }).await;
                                 }
                             });

@@ -3,6 +3,20 @@
 // web area so other sessions are never touched.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+static BOOL smScreenIsLocked(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if ([session isKindOfClass:[NSDictionary class]]) {
+        id locked = session[@"CGSSessionScreenIsLocked"];
+        if ([locked respondsToSelector:@selector(boolValue)] && [locked boolValue]) return YES;
+        id onConsole = session[@"kCGSSessionOnConsoleKey"];
+        if ([onConsole respondsToSelector:@selector(boolValue)] && ![onConsole boolValue]) return YES;
+    }
+    NSString *frontBundle = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier;
+    return [frontBundle isEqual:@"com.apple.loginwindow"] ||
+           [frontBundle isEqual:@"com.apple.ScreenSaver.Engine"];
+}
 
 static id smAttribute(AXUIElementRef element, CFStringRef key) {
     if (!element) return nil;
@@ -25,13 +39,14 @@ static NSString *smLabel(AXUIElementRef element) {
 static NSArray *smMatches(NSArray *roots, BOOL (^predicate)(AXUIElementRef)) {
     NSMutableArray *queue = [roots mutableCopy];
     NSMutableArray *found = [NSMutableArray array];
-    for (NSUInteger i = 0; i < queue.count && i < 16000; i++) {
+    for (NSUInteger i = 0; i < queue.count && i < 20000; i++) {
         AXUIElementRef element = (__bridge AXUIElementRef)queue[i];
         NSString *role = smAttribute(element, kAXRoleAttribute);
         if (i > 0 && ([role isEqual:@"AXApplication"] || [role isEqual:@"AXMenuBar"] || [role isEqual:@"AXMenuBarItem"])) {
             continue;
         }
         if (predicate(element)) [found addObject:queue[i]];
+        if ([role isEqual:@"AXStaticText"] || [role isEqual:@"AXImage"]) continue;
         NSArray *children = smAttribute(element, kAXChildrenAttribute);
         if (children) [queue addObjectsFromArray:children];
     }
@@ -56,7 +71,7 @@ static id smTargetWindowAndPage(AXUIElementRef app, NSString *path, id *outWin) 
             NSURL *url = smAttribute(element, kAXURLAttribute);
             return [url isKindOfClass:[NSURL class]] && matchPath(url);
         });
-        if (pages.count == 1) {
+        if (pages.count >= 1) {
             if (outWin) *outWin = win;
             return pages.firstObject;
         }
@@ -222,6 +237,7 @@ int clawkit_claude_ax_trusted(void) {
 int clawkit_claude_move_to_section(const char *sessionId, const char *sessionTitle, const char *sectionName) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) return 1;
+        if (smScreenIsLocked()) return 2;
         if (!sessionId || !sessionTitle || !sectionName) return 3;
         NSString *sid = [NSString stringWithUTF8String:sessionId];
         NSString *title = [NSString stringWithUTF8String:sessionTitle];
@@ -235,6 +251,7 @@ int clawkit_claude_move_to_section(const char *sessionId, const char *sessionTit
         int code = 2;
         BOOL openedSidebar = NO;
         for (NSUInteger attempt = 0; attempt < 16; attempt++) {
+            if (smScreenIsLocked()) { code = 2; break; }
             id win = nil;
             id page = smTargetWindowAndPage(app, path, &win);
             if (!page) {

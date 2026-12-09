@@ -199,29 +199,34 @@ impl Bridge {
         Some(match result {
             Ok(value) => json!({"id":id,"result":value}),
             Err(message) => {
-                let not_sent = (request["method"] == "desktop/thread/create"
-                    && request["params"]["requestId"].as_str().is_some_and(|id| {
-                        self.creations.not_sent(id) && self.native_creations.not_sent(id)
-                    }))
-                    || [
-                        "desktop/turn/start",
-                        "desktop/clarification/answer",
-                        "desktop/queue/add",
-                    ]
-                    .iter()
-                    .any(|m| request["method"] == *m)
+                let method = request["method"].as_str().unwrap_or("");
+                let not_sent = if claude::Claude::is_claude_method(method) {
+                    self.claude.request_not_sent(method, &request["params"])
+                } else {
+                    (method == "desktop/thread/create"
                         && request["params"]["requestId"].as_str().is_some_and(|id| {
-                            self.ledger.has_request(id) == Ok(false)
-                                && self
-                                    .queue
-                                    .receipt(
-                                        id,
-                                        request["params"]["threadId"].as_str().unwrap_or(""),
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .is_none()
-                        });
+                            self.creations.not_sent(id) && self.native_creations.not_sent(id)
+                        }))
+                        || [
+                            "desktop/turn/start",
+                            "desktop/clarification/answer",
+                            "desktop/queue/add",
+                        ]
+                        .iter()
+                        .any(|m| method == *m)
+                            && request["params"]["requestId"].as_str().is_some_and(|id| {
+                                self.ledger.has_request(id) == Ok(false)
+                                    && self
+                                        .queue
+                                        .receipt(
+                                            id,
+                                            request["params"]["threadId"].as_str().unwrap_or(""),
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .is_none()
+                            })
+                };
                 json!({"id":id,"error":{"code":-32001,"message":message,"data":{"notSent":not_sent}}})
             }
         })

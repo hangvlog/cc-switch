@@ -14,6 +14,8 @@ use std::{
 extern "C" {
     #[cfg(not(test))]
     fn clawkit_claude_ax_trusted() -> i32;
+    #[cfg(not(test))]
+    fn clawkit_claude_ui_ready() -> i32;
     fn clawkit_claude_select_bypass(session_id: *const std::ffi::c_char) -> i32;
     #[cfg(not(test))]
     fn clawkit_claude_move_to_section(
@@ -88,7 +90,7 @@ fn opted_in(paths: &Paths, id: &str) -> bool {
     })
 }
 
-fn opted_in_any(paths: &Paths) -> bool {
+pub(super) fn opted_in_any(paths: &Paths) -> bool {
     let Some(base) = paths.app_data.as_ref() else { return false };
     let config = fs::read(base.join("claude_desktop_config.json")).ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -103,6 +105,17 @@ fn ax_trusted() -> bool {
     { true }
     #[cfg(not(test))]
     { unsafe { clawkit_claude_ax_trusted() == 1 } }
+}
+
+pub(super) fn ui_ready() -> bool {
+    #[cfg(test)]
+    { true }
+    #[cfg(not(test))]
+    { unsafe { clawkit_claude_ui_ready() == 1 } }
+}
+
+pub(super) fn can_native_create(paths: &Paths, cwd: &str, needs_group: bool, ui_is_ready: bool) -> bool {
+    ui_is_ready && preflight_create(paths, cwd, needs_group).is_ok()
 }
 
 /// Fail fast before seeding/importing a new session so a missing macOS
@@ -125,7 +138,7 @@ pub(super) fn preflight_create(paths: &Paths, cwd: &str, needs_group: bool) -> R
     Ok(())
 }
 
-fn assigned_to(paths: &Paths, session_id: &str, group_id: &str) -> bool {
+pub(super) fn assigned_to(paths: &Paths, session_id: &str, group_id: &str) -> bool {
     sidebar::read(paths.app_data.as_deref())
         .assignments
         .get(session_id)

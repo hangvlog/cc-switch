@@ -198,7 +198,9 @@ impl Claude {
         if session
             .model
             .as_deref()
-            .is_some_and(|actual| actual != model && actual != model.trim_end_matches("[1m]"))
+            .is_some_and(|actual| {
+                actual.trim_end_matches("[1m]") != model.trim_end_matches("[1m]")
+            })
         {
             return Err("Claude 桌面采用了不同的模型，首条消息尚未发送".into());
         }
@@ -211,7 +213,20 @@ impl Claude {
         }
         #[cfg(target_os = "macos")]
         if let Some((gid, section_name)) = target_group {
-            super::native_mode::assign_section(&self.paths, &session, gid, section_name, &seed_title, opened_here)?;
+            if super::native_mode::assign_section(&self.paths, &session, gid, section_name, &seed_title, opened_here).is_err() {
+                // Never abort sending the user's message after the native session is ready;
+                // defer the sidebar section move so the background reconciler finishes it cleanly.
+                let _ = super::pending_sync::enqueue(
+                    &self.paths,
+                    sid,
+                    cwd,
+                    &seed_title,
+                    Some(gid),
+                    Some(section_name),
+                    false,
+                );
+                self.sync_wake.notify();
+            }
         }
         #[cfg(target_os = "macos")]
         if let Some(mut guard) = ui_guard.take() {
@@ -228,7 +243,7 @@ impl Claude {
             }
         }
         let transcript = session.transcript.ok_or("Claude 桌面没有新会话的记录")?;
-        if let Some(live) = live {
+        if let Some(writer) = live {
             if let Some(reason) = inbox::blocked_reason(inbox::inbound(
                 &self.paths,
                 cwd,
@@ -237,30 +252,38 @@ impl Claude {
                 return Err(reason.into());
             }
             let text = msg.peer_text()?;
-            // A stale socket did not receive any bytes. Leave this request retryable
-            // until connected, then claim it before writing to prevent duplicates.
-            let stream = inbox::connect(&live)?;
-            let changed = db
-                .execute(
-                    "UPDATE deliveries SET sent=1 WHERE session=? AND sent=0",
-                    [sid],
-                )
-                .map_err(|_| "无法确认发送状态")?;
-            if changed != 1 {
-                return Err("同一条消息正在发送".into());
-            }
-            inbox::send_connected(stream, &self.paths, &live, id, &text)?;
-            for _ in 0..45 {
-                if inbox::recorded(&transcript, id) {
-                    let ok = receipt(true);
+            // A stale socket did not receive any bytes. If the writer already exited,
+            // fall through to CLI resume; if it is still alive, surface the error without dual-writing.
+            match inbox::connect(&writer) {
+                Ok(stream) => {
+                    let changed = db
+                        .execute(
+                            "UPDATE deliveries SET sent=1 WHERE session=? AND sent=0",
+                            [sid],
+                        )
+                        .map_err(|_| "无法确认发送状态")?;
+                    if changed != 1 {
+                        return Err("同一条消息正在发送".into());
+                    }
+                    inbox::send_connected(stream, &self.paths, &writer, id, &text)?;
+                    for _ in 0..45 {
+                        if inbox::recorded(&transcript, id) {
+                            let ok = receipt(true);
+                            self.turns.remember(id, &ok);
+                            return Ok(ok);
+                        }
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    let ok = receipt(false);
                     self.turns.remember(id, &ok);
                     return Ok(ok);
                 }
-                std::thread::sleep(Duration::from_millis(120));
+                Err(err) => {
+                    if index::creation_writer(&self.paths, sid)?.is_some() {
+                        return Err(err);
+                    }
+                }
             }
-            let ok = receipt(false);
-            self.turns.remember(id, &ok);
-            return Ok(ok);
         }
         let launch = self.launch(
             gateway,
@@ -307,4 +330,119 @@ impl Claude {
             }
         }
     }
+
+    /// Run a phone-created session immediately via the official CLI when macOS UI
+    /// automation is unavailable (for example while the Mac screen is locked or
+    /// Claude Desktop is closed/minimized), then reconcile into Claude Desktop
+    /// once the session is idle and the UI is accessible.
+    pub(super) fn create_headless(
+        &self,
+        id: &str,
+        cwd: &str,
+        target_group: Option<(&str, &str)>,
+        msg: &message::Message,
+        gateway: &gateway::Gateway,
+        model: &str,
+    ) -> Result<Value, String> {
+        let _guard = self.create_lock.lock().map_err(|_| "会话创建状态不可用")?;
+        if let Some(receipt) = self.turns.receipt(id) {
+            return Ok(receipt);
+        }
+        let group_id = target_group.map(|(gid, _)| gid);
+        let registered = index::read_registry(&self.paths)
+            .iter()
+            .any(|e| e["cliSessionId"] == id);
+        if registered {
+            let thread_id = if index::imported_session(&self.paths, id)?.is_some() {
+                format!("local_{id}")
+            } else {
+                format!("cli:{id}")
+            };
+            let receipt = json!({"threadId":thread_id,"turnId":id,"groupId":group_id,"accepted":true});
+            self.turns.remember(id, &receipt);
+            return Ok(receipt);
+        }
+        if index::find_transcript(&self.paths, id, cwd).is_some() {
+            return Err("此请求编号已被其他 Claude 会话使用".into());
+        }
+        let title = super::projection::truncate(
+            if msg.text.is_empty() { "图片" } else { &msg.text },
+            60,
+        );
+        let _ = native_approval::prepare(&self.paths, cwd, id);
+        let mut launch = self.launch(gateway, cwd, ["--session-id", id], model, None, None)?;
+        launch.args.push("--name".into());
+        launch.args.push(title.clone());
+        let resume_launch = self.launch(gateway, cwd, ["--resume", id], model, None, None)?;
+        let thread_id = format!("cli:{id}");
+        #[cfg(target_os = "macos")]
+        let needs_bypass = super::permission_mode(&self.paths, None) == "bypassPermissions"
+            && (!self
+                .paths
+                .app_data
+                .as_ref()
+                .is_some_and(|b| b.join("claude_desktop_config.json").is_file())
+                || super::native_mode::opted_in_any(&self.paths));
+        #[cfg(not(target_os = "macos"))]
+        let needs_bypass = false;
+        let queued_msg = runner::QueuedMessage {
+            request_id: id.into(),
+            text: msg.text.clone(),
+            image_ids: msg.image_ids(),
+            content: msg.content(),
+            created_at: crate::now_ms(),
+        };
+        let wake = self.sync_wake.clone();
+        let after: runner::AfterExit = Box::new(move || {
+            wake.notify();
+        });
+        let mut receipt = self.turns.start(
+            &self.events,
+            id,
+            &thread_id,
+            queued_msg,
+            launch,
+            resume_launch,
+            Some(after),
+        )?;
+        let _ = index::remember(&self.paths, id, cwd, model, &title, group_id);
+        let _ = super::pending_sync::enqueue(
+            &self.paths,
+            id,
+            cwd,
+            &title,
+            group_id,
+            target_group.map(|(_, name)| name),
+            needs_bypass,
+        );
+        self.sync_wake.notify();
+        receipt["groupId"] = json!(group_id);
+        self.turns.remember(id, &receipt);
+        Ok(receipt)
+    }
+}
+
+pub(super) fn delivery_not_sent(paths: &super::Paths, sid: &str) -> bool {
+    if !index::is_uuid(sid) {
+        return true;
+    }
+    if index::read_registry(paths)
+        .iter()
+        .any(|e| e["cliSessionId"] == sid)
+    {
+        return false;
+    }
+    let db_path = native_approval::database(paths);
+    if !db_path.is_file() {
+        return true;
+    }
+    let Ok(db) = rusqlite::Connection::open(&db_path) else {
+        return false;
+    };
+    let sent: Option<i64> = db
+        .query_row("SELECT sent FROM deliveries WHERE session=?", [sid], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    sent != Some(1)
 }
