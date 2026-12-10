@@ -77,6 +77,13 @@ pub struct Claude {
     sync_wake: Arc<pending_sync::WakeSignal>,
 }
 
+#[cfg(unix)]
+impl Drop for Claude {
+    fn drop(&mut self) {
+        self.sync_wake.stop();
+    }
+}
+
 fn request_id(params: &Value) -> Result<&str, String> {
     params["requestId"].as_str().filter(|id| index::is_uuid(id)).ok_or_else(|| "发送请求编号必须为 UUID".into())
 }
@@ -446,6 +453,8 @@ impl Claude {
             return Ok(receipt);
         }
         let message = message::Message::parse(params, &self.attachments)?;
+        #[cfg(unix)]
+        let _guard = self.create_lock.lock().map_err(|_| "无法核实会话写入进程")?;
         let session = index::resolve(&self.paths, params["threadId"].as_str().unwrap_or(""))?;
         let queued_msg = runner::QueuedMessage {
             request_id: id.into(),
@@ -552,7 +561,7 @@ impl Claude {
         let model = gateway.select_model(explicit, previous)?;
         #[cfg(unix)]
         {
-            if index::read_registry(&self.paths).iter().any(|e| e["cliSessionId"] == id) {
+            if pending_sync::headless_request(&self.paths, id)?.is_some() || index::legacy_registry(&self.paths)?.iter().any(|e| e["cliSessionId"] == id) {
                 return self.create_headless(id, cwd, target_group, &message, &gateway, &model);
             }
             let has_native_state = native_approval::owns(&self.paths, id, cwd)
@@ -639,7 +648,7 @@ impl Claude {
             &self.events,
             &self.create_lock,
             &self.adopter,
-            &self.ui_ready,
+            self.ui_ready.as_ref(),
         )
     }
 }

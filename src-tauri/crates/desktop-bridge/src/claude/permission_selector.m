@@ -78,12 +78,24 @@ static NSArray *claudeWindows(AXUIElementRef app) {
 
 static id findWebArea(id window, BOOL (^urlPredicate)(NSURL *)) {
     if (!window) return nil;
-    NSArray *pages = matches(@[window], ^BOOL(AXUIElementRef element) {
-        if (!roleIs(element, @"AXWebArea")) return NO;
-        NSURL *url = attribute(element, kAXURLAttribute);
-        return [url isKindOfClass:[NSURL class]] && urlPredicate(url);
-    });
-    return pages.count >= 1 ? pages.firstObject : nil;
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:window];
+    for (NSUInteger i = 0; i < queue.count && i < 20000; i++) {
+        AXUIElementRef element = (__bridge AXUIElementRef)queue[i];
+        NSString *role = attribute(element, kAXRoleAttribute);
+        if ([role isEqual:@"AXWebArea"]) {
+            NSURL *url = attribute(element, kAXURLAttribute);
+            if ([url isKindOfClass:[NSURL class]] && urlPredicate(url)) return queue[i];
+        }
+        if ([role isEqual:@"AXStaticText"] || [role isEqual:@"AXImage"] || [role isEqual:@"AXMenuBar"] ||
+            [role isEqual:@"AXApplication"]) continue;
+        NSArray *children = attribute(element, kAXChildrenAttribute);
+        if (children) [queue addObjectsFromArray:children];
+    }
+    return nil;
+}
+
+static BOOL claudeIsFrontmost(void) {
+    return !screenIsLocked() && [NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqual:@"com.anthropic.claudefordesktop"];
 }
 
 static id targetPage(AXUIElementRef app, NSString *path) {
@@ -91,10 +103,12 @@ static id targetPage(AXUIElementRef app, NSString *path) {
         return [url.scheme isEqual:@"app"] && [url.host isEqual:@"localhost"] && [url.path isEqual:path];
     };
     id focused = attribute(app, kAXFocusedWindowAttribute);
-    id page = findWebArea(focused, matchPath);
+    if (!claudeIsFrontmost()) return nil;
+    id page = [attribute((__bridge AXUIElementRef)focused, kAXMinimizedAttribute) boolValue] ? nil : findWebArea(focused, matchPath);
     if (page) return page;
     for (id win in claudeWindows(app)) {
         if (focused && CFEqual((__bridge CFTypeRef)win, (__bridge CFTypeRef)focused)) continue;
+        if ([attribute((__bridge AXUIElementRef)win, kAXMinimizedAttribute) boolValue]) continue;
         page = findWebArea(win, matchPath);
         if (page) return page;
     }
@@ -119,7 +133,13 @@ static id findMainAppWebArea(AXUIElementRef app, id *outWindow) {
     BOOL (^isAppPage)(NSURL *) = ^BOOL(NSURL *url) {
         return [url.scheme isEqual:@"app"] && [url.host isEqual:@"localhost"] && url.path.length > 0;
     };
-    for (id win in claudeWindows(app)) {
+    id focused = attribute(app, kAXFocusedWindowAttribute);
+    NSMutableOrderedSet *windows = [NSMutableOrderedSet orderedSet];
+    if (focused) [windows addObject:focused];
+    [windows addObjectsFromArray:claudeWindows(app)];
+    for (id win in windows) {
+        NSNumber *minimized = attribute((__bridge AXUIElementRef)win, kAXMinimizedAttribute);
+        if (!minimized || minimized.boolValue) continue;
         id page = findWebArea(win, isAppPage);
         if (page) {
             if (outWindow) *outWindow = win;
@@ -135,13 +155,12 @@ static id findMainAppWebArea(AXUIElementRef app, id *outWindow) {
 // visible window exposes no AXWebArea yet, rate-limited per Claude PID.
 static id waitForMainAppWebArea(AXUIElementRef app, NSRunningApplication *claudeApp, id *outWindow, BOOL allowBootstrap) {
     id page = findMainAppWebArea(app, outWindow);
-    if (page || !allowBootstrap || !claudeApp || claudeApp.isHidden || screenIsLocked()) {
+    if (page || !allowBootstrap || !claudeApp || !claudeApp.active || claudeApp.isHidden || screenIsLocked()) {
         return page;
     }
     if (!hasVisibleWindow(app)) {
         return nil;
     }
-    enableElectronAccessibility(app);
     static NSObject *bootstrapLock = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ bootstrapLock = [[NSObject alloc] init]; });
@@ -149,7 +168,7 @@ static id waitForMainAppWebArea(AXUIElementRef app, NSRunningApplication *claude
     static CFAbsoluteTime lastAt = 0;
     BOOL shouldPoll = NO;
     pid_t pid = claudeApp.processIdentifier;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    CFAbsoluteTime now = NSProcessInfo.processInfo.systemUptime;
     @synchronized(bootstrapLock) {
         if (pid != lastPid || (now - lastAt) >= 15.0) {
             lastPid = pid;
@@ -158,11 +177,13 @@ static id waitForMainAppWebArea(AXUIElementRef app, NSRunningApplication *claude
         }
     }
     if (!shouldPoll) {
-        return findMainAppWebArea(app, outWindow);
+        return nil;
     }
-    for (NSUInteger i = 0; i < 25; i++) {
+    enableElectronAccessibility(app);
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2.5;
+    while (NSProcessInfo.processInfo.systemUptime < deadline) {
         [NSThread sleepForTimeInterval:0.1];
-        if (screenIsLocked() || claudeApp.isHidden || claudeApp.terminated) {
+        if (screenIsLocked() || !claudeApp.active || claudeApp.isHidden || claudeApp.terminated) {
             return nil;
         }
         page = findMainAppWebArea(app, outWindow);
@@ -197,10 +218,8 @@ static BOOL isBlankDraft(NSString *text) {
 
 @interface ClawKitUiSnapshot : NSObject
 @property (nonatomic) pid_t frontmostPid;
-@property (nonatomic) BOOL claudeWasFrontmost;
-@property (nonatomic) BOOL claudeWasHidden;
-@property (nonatomic) BOOL mainWindowWasMinimized;
-@property (nonatomic, copy) NSString *focusedWindowTitle;
+@property (nonatomic, strong) id mainWindow;
+@property (nonatomic, strong) id focusedWindow;
 @property (nonatomic, copy) NSString *mainSessionPath;
 @property (nonatomic) BOOL hasPrompt;
 @property (nonatomic) BOOL promptFocused;
@@ -222,7 +241,7 @@ static int pickMode(AXUIElementRef app, NSString *path) {
     BOOL opened = NO, selected = NO, confirmed = NO, enabledAx = NO;
     for (NSUInteger attempt = 0; attempt < 34; attempt++) {
         @autoreleasepool {
-            if (screenIsLocked()) return 2;
+            if (!claudeIsFrontmost()) return 2;
             id page = targetPage(app, path);
             if (!page) {
                 if (opened) return 2;
@@ -253,6 +272,7 @@ static int pickMode(AXUIElementRef app, NSString *path) {
                 }
                 if (candidates.count > 1) return 3;
                 if (candidates.count == 1) {
+                    if (!claudeIsFrontmost() || ![page isEqual:targetPage(app, path)]) return 2;
                     if (AXUIElementPerformAction((__bridge AXUIElementRef)candidates.firstObject, kAXPressAction) != kAXErrorSuccess) return 3;
                     if (!opened) opened = YES;
                     else if (!selected) selected = YES;
@@ -265,15 +285,16 @@ static int pickMode(AXUIElementRef app, NSString *path) {
     return opened ? 3 : 2;
 }
 
-static BOOL pressBackButton(AXUIElementRef app, id mainWin) {
+static BOOL pressBackButton(AXUIElementRef app, id mainWin, NSString *importedPath) {
     NSArray *backNames = @[@"Back", @"返回"];
-    id page = findMainAppWebArea(app, NULL);
+    id page = targetPage(app, importedPath);
+    if (!page) return NO;
     for (id root in page ? @[page, mainWin ?: page] : (mainWin ? @[mainWin] : @[])) {
         NSArray *btns = matches(@[root], ^BOOL(AXUIElementRef e) {
             return roleIs(e, @"AXButton") && hasTitleOrDesc(e, backNames) &&
                    [attribute(e, kAXEnabledAttribute) boolValue];
         });
-        if (btns.count == 1 &&
+        if (btns.count == 1 && claudeIsFrontmost() && [attribute(app, kAXFocusedWindowAttribute) isEqual:mainWin] && [targetPage(app, importedPath) isEqual:page] &&
             AXUIElementPerformAction((__bridge AXUIElementRef)btns.firstObject, kAXPressAction) == kAXErrorSuccess) {
             return YES;
         }
@@ -284,6 +305,7 @@ static BOOL pressBackButton(AXUIElementRef app, id mainWin) {
 static BOOL waitForMainPath(AXUIElementRef app, NSString *expectedPath) {
     for (NSUInteger i = 0; i < 16; i++) {
         [NSThread sleepForTimeInterval:0.06];
+        if (!claudeIsFrontmost()) return NO;
         id p = findMainAppWebArea(app, NULL);
         NSURL *u = p ? attribute((__bridge AXUIElementRef)p, kAXURLAttribute) : nil;
         if ([u.path isEqual:expectedPath]) return YES;
@@ -309,15 +331,13 @@ void *clawkit_claude_capture_ui(void) {
         NSRunningApplication *claudeApp = apps.firstObject;
         ClawKitUiSnapshot *snap = [[ClawKitUiSnapshot alloc] init];
         snap.frontmostPid = front ? front.processIdentifier : 0;
-        snap.claudeWasFrontmost = [frontBundle isEqual:@"com.anthropic.claudefordesktop"];
-        snap.claudeWasHidden = claudeApp.isHidden;
+        if (![frontBundle isEqual:@"com.anthropic.claudefordesktop"] || !claudeApp.active) return NULL;
         AXUIElementRef ax = AXUIElementCreateApplication(claudeApp.processIdentifier);
-        AXUIElementSetMessagingTimeout(ax, 0.5);
+        AXUIElementSetMessagingTimeout(ax, 1.0);
         id focusedWin = attribute(ax, kAXFocusedWindowAttribute);
-        if (focusedWin && roleIs((__bridge AXUIElementRef)focusedWin, @"AXWindow"))
-            snap.focusedWindowTitle = attribute((__bridge AXUIElementRef)focusedWin, kAXTitleAttribute);
         id mainWin = nil, mainPage = waitForMainAppWebArea(ax, claudeApp, &mainWin, YES);
-        if (mainWin) snap.mainWindowWasMinimized = [attribute((__bridge AXUIElementRef)mainWin, kAXMinimizedAttribute) boolValue];
+        snap.mainWindow = mainWin;
+        snap.focusedWindow = focusedWin;
         if (mainPage) {
             NSURL *url = attribute((__bridge AXUIElementRef)mainPage, kAXURLAttribute);
             if ([url isKindOfClass:[NSURL class]] && url.path.length > 0) snap.mainSessionPath = url.path;
@@ -333,7 +353,7 @@ void *clawkit_claude_capture_ui(void) {
             if (readRange(field, &range)) { snap.hasRange = YES; snap.promptRange = range; }
         }
         CFRelease(ax);
-        if (snap.frontmostPid == 0 && !snap.mainSessionPath && !snap.focusedWindowTitle) return NULL;
+        if (!snap.mainSessionPath || !snap.mainWindow || ![snap.mainWindow isEqual:snap.focusedWindow] || !claudeIsFrontmost()) return NULL;
         return (__bridge_retained void *)snap;
     }
 }
@@ -347,115 +367,47 @@ int clawkit_claude_restore_ui(void *rawSnapshot, const char *importedSessionId) 
     if (!rawSnapshot) return 0;
     @autoreleasepool {
         ClawKitUiSnapshot *snap = (__bridge_transfer ClawKitUiSnapshot *)rawSnapshot;
-        if (!AXIsProcessTrusted()) return 1;
-        NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.anthropic.claudefordesktop"];
-        if (apps.count != 1) return 2;
-        AXUIElementRef ax = AXUIElementCreateApplication([apps.firstObject processIdentifier]);
-        AXUIElementSetMessagingTimeout(ax, 0.5);
-
-        NSString *importedPath = importedSessionId
-            ? [@"/epitaxy/" stringByAppendingString:[NSString stringWithUTF8String:importedSessionId]] : nil;
-        BOOL navigatedBack = NO;
-        if (snap.mainSessionPath.length > 0 && ![snap.mainSessionPath isEqual:importedPath]) {
-            id mainWin = nil;
-            id curPage = findMainAppWebArea(ax, &mainWin);
-            if (!curPage) {
-                enableElectronAccessibility(ax);
-                curPage = findMainAppWebArea(ax, &mainWin);
-            }
-            NSURL *curUrl = curPage ? attribute((__bridge AXUIElementRef)curPage, kAXURLAttribute) : nil;
-            if (![curUrl.path isEqual:snap.mainSessionPath]) {
-                BOOL reached = pressBackButton(ax, mainWin) && waitForMainPath(ax, snap.mainSessionPath);
-                if (!reached && ([snap.mainSessionPath isEqual:@"/epitaxy"] || [snap.mainSessionPath hasPrefix:@"/epitaxy/"])) {
-                    openDeepLinkBackground([@"claude://claude.ai" stringByAppendingString:snap.mainSessionPath]);
-                    waitForMainPath(ax, snap.mainSessionPath);
-                }
-                navigatedBack = YES;
-            }
+        if (!AXIsProcessTrusted() || !claudeIsFrontmost()) return 1;
+        NSRunningApplication *active = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (active.processIdentifier != snap.frontmostPid || !importedSessionId) return 2;
+        AXUIElementRef ax = AXUIElementCreateApplication(active.processIdentifier);
+        AXUIElementSetMessagingTimeout(ax, 1.0);
+        NSString *importedPath = [@"/epitaxy/" stringByAppendingString:[NSString stringWithUTF8String:importedSessionId]];
+        id mainWin = nil;
+        id page = findMainAppWebArea(ax, &mainWin);
+        NSURL *url = page ? attribute((__bridge AXUIElementRef)page, kAXURLAttribute) : nil;
+        // Only undo navigation that we can still attribute to this import.
+        // A new window, process, foreground app or third path belongs to the user.
+        if (![mainWin isEqual:snap.mainWindow] || ![attribute(ax, kAXFocusedWindowAttribute) isEqual:mainWin]
+            || ![url.path isEqual:importedPath] || [url.path isEqual:snap.mainSessionPath] || !claudeIsFrontmost()) {
+            CFRelease(ax);
+            return 2;
         }
-        if (navigatedBack) [NSThread sleepForTimeInterval:0.12];
-
-        if (snap.claudeWasFrontmost) {
-            id targetWin = nil;
-            if (snap.focusedWindowTitle.length > 0 && ![snap.focusedWindowTitle isEqual:@"Claude"]) {
-                for (id win in claudeWindows(ax)) {
-                    if ([attribute((__bridge AXUIElementRef)win, kAXTitleAttribute) isEqual:snap.focusedWindowTitle]) {
-                        targetWin = win;
-                        break;
-                    }
+        BOOL restored = pressBackButton(ax, mainWin, importedPath) && waitForMainPath(ax, snap.mainSessionPath);
+        if (!restored && claudeIsFrontmost() && [attribute(ax, kAXFocusedWindowAttribute) isEqual:mainWin]
+            && [targetPage(ax, importedPath) isEqual:page] &&
+            ([snap.mainSessionPath isEqual:@"/epitaxy"] || [snap.mainSessionPath hasPrefix:@"/epitaxy/"])) {
+            openDeepLinkBackground([@"claude://claude.ai" stringByAppendingString:snap.mainSessionPath]);
+            restored = waitForMainPath(ax, snap.mainSessionPath);
+        }
+        if (restored && claudeIsFrontmost() && [attribute(ax, kAXFocusedWindowAttribute) isEqual:mainWin] && snap.hasPrompt) {
+            id prompt = findPromptField(mainWin);
+            if (prompt && claudeIsFrontmost()) {
+                AXUIElementRef field = (__bridge AXUIElementRef)prompt;
+                NSString *cur = attribute(field, kAXValueAttribute);
+                if (isBlankDraft(cur) && !isBlankDraft(snap.promptValue)) {
+                    AXUIElementSetAttributeValue(field, kAXValueAttribute, (__bridge CFTypeRef)snap.promptValue);
+                    cur = attribute(field, kAXValueAttribute);
                 }
-                if (targetWin) {
-                    AXUIElementRef tw = (__bridge AXUIElementRef)targetWin;
-                    for (NSUInteger i = 0; i < 3; i++) {
-                        AXUIElementPerformAction(tw, kAXRaiseAction);
-                        AXUIElementSetAttributeValue(tw, kAXMainAttribute, kCFBooleanTrue);
-                        AXUIElementSetAttributeValue(ax, kAXFocusedWindowAttribute, tw);
-                        id cur = attribute(ax, kAXFocusedWindowAttribute);
-                        if (cur && [attribute((__bridge AXUIElementRef)cur, kAXTitleAttribute) isEqual:snap.focusedWindowTitle]) break;
-                        [NSThread sleepForTimeInterval:0.06];
-                    }
-                }
-            } else {
-                findMainAppWebArea(ax, &targetWin);
-            }
-            if (targetWin && snap.hasPrompt) {
-                id prompt = nil;
-                for (NSUInteger i = 0; i < 14 && !prompt; i++) {
-                    prompt = findPromptField(targetWin);
-                    if (!prompt) [NSThread sleepForTimeInterval:0.06];
-                }
-                if (prompt) {
-                    AXUIElementRef field = (__bridge AXUIElementRef)prompt;
-                    NSString *curVal = attribute(field, kAXValueAttribute);
-                    if (!isBlankDraft(snap.promptValue) && isBlankDraft(curVal)) {
-                        [NSThread sleepForTimeInterval:0.12];
-                        curVal = attribute(field, kAXValueAttribute);
-                        if (isBlankDraft(curVal)) {
-                            AXUIElementSetAttributeValue(field, kAXValueAttribute, (__bridge CFTypeRef)snap.promptValue);
-                            curVal = snap.promptValue;
-                        }
-                    }
-                    if (snap.promptFocused) AXUIElementSetAttributeValue(field, kAXFocusedAttribute, kCFBooleanTrue);
-                    if (snap.hasRange && [curVal isKindOfClass:[NSString class]]) {
-                        CFIndex len = (CFIndex)curVal.length;
-                        CFRange r = snap.promptRange;
-                        if (snap.promptValue && curVal.length > snap.promptValue.length) {
-                            r = CFRangeMake(len, 0);
-                        } else {
-                            if (r.location < 0) r.location = 0;
-                            if (r.location > len) r.location = len;
-                            if (r.length < 0 || r.location + r.length > len) r.length = 0;
-                        }
-                        AXValueRef rangeVal = AXValueCreate(kAXValueCFRangeType, &r);
-                        if (rangeVal) {
-                            AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute, rangeVal);
-                            CFRelease(rangeVal);
-                        }
+                if ([cur isEqual:snap.promptValue] && snap.promptFocused && claudeIsFrontmost()) {
+                    AXUIElementSetAttributeValue(field, kAXFocusedAttribute, kCFBooleanTrue);
+                    if (snap.hasRange && snap.promptRange.location >= 0 && snap.promptRange.length >= 0 && NSMaxRange(NSMakeRange(snap.promptRange.location,snap.promptRange.length)) <= cur.length) {
+                        CFRange selection = snap.promptRange;
+                        AXValueRef range = AXValueCreate(kAXValueCFRangeType, &selection);
+                        if (range) { AXUIElementSetAttributeValue(field,kAXSelectedTextRangeAttribute,range); CFRelease(range); }
                     }
                 }
             }
-        } else {
-            if (snap.frontmostPid > 0) {
-                AXUIElementRef prevAx = AXUIElementCreateApplication(snap.frontmostPid);
-                if (prevAx) {
-                    AXUIElementSetMessagingTimeout(prevAx, 0.3);
-                    AXUIElementSetAttributeValue(prevAx, kAXFrontmostAttribute, kCFBooleanTrue);
-                    CFRelease(prevAx);
-                }
-                NSRunningApplication *prev = [NSRunningApplication runningApplicationWithProcessIdentifier:snap.frontmostPid];
-                if (prev && !prev.terminated) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                    [prev activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-#pragma clang diagnostic pop
-                }
-            }
-            if (snap.mainWindowWasMinimized) {
-                id mainWin = nil;
-                findMainAppWebArea(ax, &mainWin);
-                if (mainWin) AXUIElementSetAttributeValue((__bridge AXUIElementRef)mainWin, kAXMinimizedAttribute, kCFBooleanTrue);
-            }
-            if (snap.claudeWasHidden) [apps.firstObject hide];
         }
         CFRelease(ax);
         return 0;
@@ -468,12 +420,12 @@ int clawkit_claude_ui_ready(void) {
         NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.anthropic.claudefordesktop"];
         if (apps.count != 1) return 0;
         NSRunningApplication *claudeApp = apps.firstObject;
-        if (claudeApp.isHidden) return 0;
+        if (claudeApp.isHidden || !claudeApp.active) return 0;
         AXUIElementRef ax = AXUIElementCreateApplication(claudeApp.processIdentifier);
-        AXUIElementSetMessagingTimeout(ax, 0.5);
+        AXUIElementSetMessagingTimeout(ax, 1.0);
         id mainWin = nil;
         id page = waitForMainAppWebArea(ax, claudeApp, &mainWin, YES);
-        BOOL ready = page != nil && (!mainWin || ![attribute((__bridge AXUIElementRef)mainWin, kAXMinimizedAttribute) boolValue]);
+        BOOL ready = page && mainWin && claudeIsFrontmost() && [attribute(ax, kAXFocusedWindowAttribute) isEqual:mainWin];
         CFRelease(ax);
         return ready ? 1 : 0;
     }
@@ -482,11 +434,11 @@ int clawkit_claude_ui_ready(void) {
 int clawkit_claude_select_bypass(const char *sessionId) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) return 1;
-        if (screenIsLocked()) return 2;
+        if (!claudeIsFrontmost()) return 2;
         NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.anthropic.claudefordesktop"];
         if (apps.count != 1) return 2;
         AXUIElementRef app = AXUIElementCreateApplication([apps.firstObject processIdentifier]);
-        AXUIElementSetMessagingTimeout(app, 0.5);
+        AXUIElementSetMessagingTimeout(app, 1.0);
         int result = pickMode(app, [@"/epitaxy/" stringByAppendingString:[NSString stringWithUTF8String:sessionId]]);
         CFRelease(app);
         return result;

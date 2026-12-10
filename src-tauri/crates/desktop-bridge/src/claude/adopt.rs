@@ -7,13 +7,15 @@ pub fn resume_url(cli_id: &str) -> Option<String> {
     super::index::is_uuid(cli_id).then(|| format!("claude://resume?session={cli_id}"))
 }
 
-/// Opens the link without bringing the desktop to the foreground.
+/// macOS Launch Services receives a background-open request, but Claude's own
+/// URL handler can focus its window. Check again just before dispatch.
 pub fn open(cli_id: &str) -> Result<(), String> {
     let url = resume_url(cli_id).ok_or("Claude 会话 ID 无效")?;
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut c = Command::new("/usr/bin/open");
-        c.args(["-g", &url]);
+        if !super::native_mode::ui_ready() { return Err("Claude 窗口已切换，请稍后重试导入".into()); }
+        c.args(["-g", "-b", "com.anthropic.claudefordesktop", &url]);
         c
     };
     #[cfg(windows)]

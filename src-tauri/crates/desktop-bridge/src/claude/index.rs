@@ -10,6 +10,7 @@ use std::{
 #[cfg(unix)]
 use std::io;
 
+#[cfg(not(unix))]
 const MAX_REGISTRY: usize = 200;
 
 #[derive(Clone, Debug)]
@@ -284,6 +285,18 @@ pub(super) fn imported_session(paths: &Paths, sid: &str) -> Result<Option<Sessio
             session = Some(session_from(paths, &raw, &HashMap::new()).ok_or(unreadable)?);
         }
     }
+    // Desktop-originated sessions can have a different native UUID. Match
+    // metadata without opening other transcripts or replacing an ambiguous ID.
+    for record in desktop_records(paths).iter().filter(|r| r["cliSessionId"] == sid && r["sessionId"] != id) {
+        let other = record["sessionId"].as_str().filter(|v|
+            v.strip_prefix("local_").is_some_and(is_uuid)).ok_or(unreadable)?;
+        if session.is_some() {
+            return Err("Claude 桌面会话身份不唯一，首条消息尚未发送".into());
+        }
+        let exact = desktop_record_by_name(paths, &format!("{other}.json")).ok_or(unreadable)?;
+        if exact["cliSessionId"] != sid || exact["sessionId"] != other { return Err(unreadable.into()); }
+        session = Some(session_from(paths, &exact, &HashMap::new()).ok_or(unreadable)?);
+    }
     Ok(session)
 }
 
@@ -390,15 +403,24 @@ fn session_from(paths: &Paths, raw: &Value, live: &HashMap<String, Live>) -> Opt
     session_from_opts(paths, raw, live, None, true)
 }
 
+pub(super) fn legacy_registry(paths: &Paths) -> Result<Vec<Value>, String> {
+    match fs::read(&paths.registry) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|_| "无法解析手机会话登记簿".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(_) => Err("无法读取手机会话登记簿".into()),
+    }
+}
+
 pub fn read_registry(paths: &Paths) -> Vec<Value> {
-    fs::read(&paths.registry)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+    #[allow(unused_mut)]
+    let mut entries = legacy_registry(paths).unwrap_or_default();
+    #[cfg(unix)]
+    entries.extend(super::pending_sync::registry_entries(paths).unwrap_or_default());
+    entries
 }
 
 /// Track phone-created CLI sessions until Claude Desktop imports them.
+#[cfg(not(unix))]
 pub fn remember(paths: &Paths, cli_id: &str, cwd: &str, model: &str, title: &str, group_id: Option<&str>) -> Result<(), String> {
     let mut entries = read_registry(paths);
     entries.retain(|e| e["cliSessionId"] != cli_id);

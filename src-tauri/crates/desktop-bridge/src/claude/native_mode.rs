@@ -45,6 +45,10 @@ impl UiGuard {
         Self { snapshot, imported: None }
     }
 
+    pub(super) fn can_navigate(&self) -> bool {
+        cfg!(test) || !self.snapshot.is_null()
+    }
+
     pub(super) fn mark_navigated(&mut self, session_id: impl Into<String>) {
         self.imported = Some(session_id.into());
     }
@@ -150,7 +154,6 @@ pub(super) fn assign_section(
     paths: &Paths,
     session: &index::Session,
     group_id: &str,
-    section_name: &str,
     fallback_title: &str,
     already_opened: bool,
 ) -> Result<(), String> {
@@ -159,7 +162,7 @@ pub(super) fn assign_section(
     }
     #[cfg(test)]
     {
-        let _ = (section_name, fallback_title, already_opened);
+        let _ = (fallback_title, already_opened);
         return Ok(());
     }
     #[cfg(not(test))]
@@ -170,20 +173,19 @@ pub(super) fn assign_section(
         }
         let mut ui_guard = if already_opened { None } else { Some(UiGuard::capture()) };
         if !already_opened {
+            if !ui_guard.as_ref().is_some_and(UiGuard::can_navigate) || !ui_ready() { return Err("Claude 窗口当前不可操作".into()); }
             adopt::open(&session.cli_id)?;
             if let Some(guard) = ui_guard.as_mut() {
                 guard.mark_navigated(session.id.clone());
             }
         }
+        let layout = sidebar::read(paths.app_data.as_deref());
+        let section_name = layout.manual_section_name(group_id).ok_or("所选项目分组不存在或已隐藏")?;
         let title = if session.title.trim().is_empty() { fallback_title } else { session.title.as_str() };
         let c_id = CString::new(session.id.as_str()).map_err(|_| "Claude 会话编号无效")?;
         let c_title = CString::new(title).map_err(|_| "Claude 会话标题无效")?;
         let c_section = CString::new(section_name).map_err(|_| "Claude 分组名称无效")?;
-        let mut code = unsafe { clawkit_claude_move_to_section(c_id.as_ptr(), c_title.as_ptr(), c_section.as_ptr()) };
-        if code == 2 && already_opened {
-            adopt::open(&session.cli_id)?;
-            code = unsafe { clawkit_claude_move_to_section(c_id.as_ptr(), c_title.as_ptr(), c_section.as_ptr()) };
-        }
+        let code = unsafe { clawkit_claude_move_to_section(c_id.as_ptr(), c_title.as_ptr(), c_section.as_ptr()) };
         match code {
             0 => (),
             1 => return Err("请在 Mac 系统设置的「隐私与安全性 → 辅助功能」允许 ClawKit Desktop，再将新会话归入目标项目分组".into()),
@@ -222,6 +224,7 @@ fn ensure_with_open(paths: &Paths, session: &index::Session, already_opened: boo
     }
     let mut ui_guard = if already_opened { None } else { Some(UiGuard::capture()) };
     if !already_opened {
+        if !ui_guard.as_ref().is_some_and(UiGuard::can_navigate) || !ui_ready() { return Err("Claude 窗口当前不可操作".into()); }
         adopt::open(&session.cli_id)?;
         if let Some(guard) = ui_guard.as_mut() {
             guard.mark_navigated(session.id.clone());
@@ -229,11 +232,7 @@ fn ensure_with_open(paths: &Paths, session: &index::Session, already_opened: boo
     }
     let id = CString::new(session.id.as_str()).map_err(|_| "Claude 会话编号无效")?;
     // The native helper reads this borrowed C string synchronously.
-    let mut code = unsafe { clawkit_claude_select_bypass(id.as_ptr()) };
-    if code == 2 && already_opened {
-        adopt::open(&session.cli_id)?;
-        code = unsafe { clawkit_claude_select_bypass(id.as_ptr()) };
-    }
+    let code = unsafe { clawkit_claude_select_bypass(id.as_ptr()) };
     match code {
         0 => (),
         1 => return Err("请在 Mac 系统设置的「隐私与安全性 → 辅助功能」允许 ClawKit Desktop，或在 Claude 中为此会话选择 Bypass permissions".into()),

@@ -717,6 +717,15 @@ echo '{{"type":"result","is_error":false,"duration_ms":5,"total_cost_usd":0,"res
     assert!(recorded_args.contains("--permission-mode bypassPermissions"), "args={recorded_args}");
     assert!(recorded_args.contains("--name"), "args={recorded_args}");
 
+    f.claude.turns = runner::Turns::default();
+    let mut conflicting = params.clone();
+    conflicting["text"] = json!("different first message");
+    assert!(f.claude.dispatch("claude/thread/create", &conflicting).unwrap_err().contains("另一条消息"));
+    let replay = f.claude.dispatch("claude/thread/create", &params).unwrap();
+    assert_eq!(replay["threadId"], receipt["threadId"]);
+    assert_eq!(replay["accepted"], true);
+    assert!(!f.claude.paths.registry.exists(), "SQLite survives a restart without a JSON mirror");
+
     // Group stays preserved on list/read while Mac is still locked.
     let list = f.claude.dispatch("claude/thread/list", &json!({})).unwrap();
     let created_row = list["data"].as_array().unwrap().iter().find(|t| t["cliSessionId"] == sid).unwrap();
@@ -842,3 +851,111 @@ fn pending_sync_wake_signal_preserves_concurrent_notify_and_survives_multi_day_l
     assert!(!pending_sync::has_any(&f.claude.paths));
 }
 
+
+#[test]
+fn pending_sync_retains_real_transcripts_after_retry_or_age_limits() {
+    let mut f = fixture();
+    f.claude.set_ui_ready(Arc::new(|| false));
+    for (attempts, age) in [(20, 1), (0, 15 * 86400)] {
+        let sid = uuid::Uuid::new_v4().to_string();
+        let dir = f.claude.paths.claude_home.join("projects").join(index::encode_project(&f.cwd));
+        fs::write(dir.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+        pending_sync::enqueue(&f.claude.paths, &sid, &f.cwd, "task", None, None, false).unwrap();
+        let db = rusqlite::Connection::open(native_approval::database(&f.claude.paths)).unwrap();
+        db.execute("UPDATE pending_sync SET attempts=?1, created_at=unixepoch()-?2 WHERE session=?3",
+            rusqlite::params![attempts, age, sid]).unwrap();
+        assert!(f.claude.reconcile_pending_once(), "lost pending transcript at attempts={attempts}, age={age}");
+        assert_eq!(db.query_row("SELECT count(*) FROM pending_sync WHERE session=?", [&sid], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+}
+
+#[test]
+fn pending_sync_does_not_park_on_unreadable_sqlite() {
+    let f = fixture();
+    let file = native_approval::database(&f.claude.paths);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, "bad header").unwrap();
+    assert!(f.claude.reconcile_pending_once());
+}
+
+#[test]
+fn registry_recovery_is_scoped_idempotent_and_preserves_retries() {
+    let f = fixture();
+    let paths = &f.claude.paths;
+    let sid = uuid::Uuid::new_v4().to_string();
+    let missing = uuid::Uuid::new_v4().to_string();
+    let dir = paths.claude_home.join("projects").join(index::encode_project(&f.cwd));
+    fs::write(dir.join(format!("{sid}.jsonl")), "record").unwrap();
+    fs::create_dir_all(paths.registry.parent().unwrap()).unwrap();
+    fs::write(&paths.registry, json!([
+        {"cliSessionId":sid,"cwd":f.cwd,"title":"first\n  second","groupId":null},
+        {"cliSessionId":CLI_ID,"cwd":f.cwd,"title":"already imported under another ID"},
+        {"cliSessionId":missing,"cwd":f.cwd,"title":"absent transcript"}
+    ]).to_string()).unwrap();
+    pending_sync::recover_registry(paths).unwrap();
+    let db = rusqlite::Connection::open(native_approval::database(paths)).unwrap();
+    db.execute("UPDATE pending_sync SET attempts=8 WHERE session=?", [&sid]).unwrap();
+    pending_sync::recover_registry(paths).unwrap();
+    assert_eq!(db.query_row("SELECT count(*),session,title,attempts FROM pending_sync", [],
+        |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?))).unwrap(),
+        (1,sid,"first second".into(),8));
+}
+
+#[test]
+fn an_external_live_cli_and_duplicate_desktop_identity_block_adoption() {
+    let mut f = fixture();
+    let paths = &f.claude.paths;
+    let path = paths.app_data.as_ref().unwrap().join("claude-code-sessions/acct/org");
+    let canonical = format!("local_{CLI_ID}");
+    fs::write(path.join(format!("{canonical}.json")), json!({"sessionId":canonical,"cliSessionId":CLI_ID,"cwd":f.cwd}).to_string()).unwrap();
+    assert!(index::imported_session(paths, CLI_ID).is_err());
+    fs::remove_file(path.join(format!("{canonical}.json"))).unwrap();
+    assert_eq!(index::imported_session(paths,CLI_ID).unwrap().unwrap().id,LOCAL_ID);
+    fs::remove_file(path.join(format!("{LOCAL_ID}.json"))).unwrap();
+    let writers = paths.claude_home.join("sessions");
+    fs::create_dir_all(&writers).unwrap();
+    fs::write(writers.join("live.json"), json!({"pid":std::process::id(),"sessionId":CLI_ID}).to_string()).unwrap();
+    pending_sync::enqueue(paths,CLI_ID,&f.cwd,"external",None,None,false).unwrap();
+    f.claude.set_adopter(Arc::new(|_| panic!("second writer started")));
+    assert!(f.claude.reconcile_pending_once());
+}
+
+#[test]
+fn native_import_failure_keeps_seed_and_reports_first_message_unsent() {
+    let mut f = fixture();
+    let dir = f.claude.paths.claude_home.join("projects").join(index::encode_project(&f.cwd));
+    let cli = f.root.path().join("seed-cli");
+    fs::write(&cli, format!(r#"#!/bin/sh
+while [ "$1" != --session-id ]; do shift; done
+read line
+printf '%s\n' "$line" > '{}/'"$2".jsonl
+"#, dir.display())).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    f.claude.paths.cli_override = Some(cli);
+    f.claude.set_adopter(Arc::new(|_| Err("desktop vanished after seed".into())));
+    let sid = uuid::Uuid::new_v4().to_string();
+    let params = json!({"cwd":f.cwd,"requestId":sid,"text":"real message"});
+    assert!(f.claude.dispatch("claude/thread/create",&params).unwrap_err().contains("desktop vanished"));
+    assert!(f.claude.request_not_sent("claude/thread/create",&params));
+    assert!(pending_sync::has_any(&f.claude.paths));
+}
+
+#[test]
+fn failed_queue_write_precedes_any_headless_cli_delivery() {
+    let mut f = fixture();
+    f.claude.set_ui_ready(Arc::new(|| false));
+    let sid = uuid::Uuid::new_v4().to_string();
+    let paths = &f.claude.paths;
+    fs::create_dir_all(paths.registry.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(native_approval::database(paths)).unwrap();
+    db.execute_batch("CREATE TABLE pending_sync(unexpected INTEGER)").unwrap();
+    let marker = f.root.path().join("spawned");
+    let cli = f.root.path().join("delivery-cli");
+    fs::write(&cli, format!("#!/bin/sh\ntouch '{}'\n",marker.display())).unwrap();
+    fs::set_permissions(&cli,fs::Permissions::from_mode(0o755)).unwrap();
+    f.claude.paths.cli_override = Some(cli);
+    let params=json!({"cwd":f.cwd,"requestId":sid,"text":"durable first"});
+    assert!(f.claude.dispatch("claude/thread/create",&params).is_err());
+    assert!(!marker.exists());
+    assert!(super::pending_sync::headless_request(&f.claude.paths,&sid).unwrap().is_none());
+}

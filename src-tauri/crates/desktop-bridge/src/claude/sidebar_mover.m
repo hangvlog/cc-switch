@@ -25,6 +25,19 @@ static id smAttribute(AXUIElementRef element, CFStringRef key) {
         ? CFBridgingRelease(value) : nil;
 }
 
+static BOOL smCanInteract(void) {
+    return !smScreenIsLocked() && [NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqual:@"com.anthropic.claudefordesktop"];
+}
+
+static AXError smAction(AXUIElementRef e, CFStringRef action) {
+    return smCanInteract() ? AXUIElementPerformAction(e, action) : kAXErrorCannotComplete;
+}
+
+static NSString *smNormalize(NSString *s) {
+    return [[[s componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]] componentsJoinedByString:@" "];
+}
+
 static BOOL smRoleIs(AXUIElementRef element, NSString *role) {
     return [smAttribute(element, kAXRoleAttribute) isEqual:role];
 }
@@ -71,6 +84,7 @@ static id smTargetWindowAndPage(AXUIElementRef app, NSString *path, id *outWin) 
         [windows addObject:obj];
     }
     for (id win in windows) {
+        if ([smAttribute((__bridge AXUIElementRef)win, kAXMinimizedAttribute) boolValue]) continue;
         NSArray *pages = smMatches(@[win], ^BOOL(AXUIElementRef element) {
             if (!smRoleIs(element, @"AXWebArea")) return NO;
             NSURL *url = smAttribute(element, kAXURLAttribute);
@@ -110,7 +124,8 @@ static BOOL smIsRecentsButton(AXUIElementRef element) {
 static BOOL smMatchesMoreOptions(AXUIElementRef element, NSString *sessionTitle) {
     if (!smRoleIs(element, @"AXPopUpButton") && !smRoleIs(element, @"AXButton") && !smRoleIs(element, @"AXMenuButton")) return NO;
     if (![smAttribute(element, kAXEnabledAttribute) boolValue]) return NO;
-    NSString *label = smLabel(element);
+    NSString *label = smNormalize(smLabel(element));
+    sessionTitle = smNormalize(sessionTitle);
     if (label.length == 0 || sessionTitle.length == 0) return NO;
     NSArray *prefixes = @[
         @"More options for ", @"Plus d’options pour ", @"Weitere Optionen für ",
@@ -145,14 +160,13 @@ static BOOL smIsTargetSection(AXUIElementRef element, NSString *sectionName) {
     if (!smRoleIs(element, @"AXMenuItem")) return NO;
     if (![smAttribute(element, kAXEnabledAttribute) boolValue]) return NO;
     NSString *label = smLabel(element);
-    if ([label isEqual:sectionName]) return YES;
-    return [label hasPrefix:[sectionName stringByAppendingString:@" "]] ||
-           [label hasPrefix:[sectionName stringByAppendingString:@"\n"]];
+    return [smNormalize(label) isEqual:smNormalize(sectionName)];
 }
 
 static id smFindMenuItem(AXUIElementRef app, NSString *path, BOOL (^predicate)(AXUIElementRef), NSUInteger polls) {
     for (NSUInteger i = 0; i < polls; i++) {
         @autoreleasepool {
+            if (!smCanInteract()) return nil;
             id win = nil;
             id page = smTargetWindowAndPage(app, path, &win);
             if (!page || !win) return nil;
@@ -168,10 +182,10 @@ static NSArray *smRecentsRows(id page) {
     NSArray *buttons = smMatches(@[page], ^BOOL(AXUIElementRef e) { return smIsRecentsButton(e); });
     if (buttons.count == 0) return @[];
     AXUIElementRef btn = (__bridge AXUIElementRef)buttons.firstObject;
-    AXUIElementPerformAction(btn, CFSTR("AXScrollToVisible"));
+    smAction(btn, CFSTR("AXScrollToVisible"));
     id expanded = smAttribute(btn, kAXExpandedAttribute);
     if (expanded && ![expanded boolValue]) {
-        AXUIElementPerformAction(btn, kAXPressAction);
+        smAction(btn, kAXPressAction);
         [NSThread sleepForTimeInterval:0.15];
     } else {
         [NSThread sleepForTimeInterval:0.12];
@@ -201,36 +215,37 @@ static NSArray *smRecentsRows(id page) {
 
 static BOOL smTryTrigger(AXUIElementRef app, NSString *path, id trigger, NSString *sectionName) {
     AXUIElementRef trigRef = (__bridge AXUIElementRef)trigger;
-    AXUIElementPerformAction(trigRef, CFSTR("AXScrollToVisible"));
+    smAction(trigRef, CFSTR("AXScrollToVisible"));
     [NSThread sleepForTimeInterval:0.06];
-    if (AXUIElementPerformAction(trigRef, kAXPressAction) != kAXErrorSuccess) {
+    if (smAction(trigRef, kAXPressAction) != kAXErrorSuccess) {
         return NO;
     }
     id moveItem = smFindMenuItem(app, path, ^BOOL(AXUIElementRef e) {
         return smIsMoveToSection(e);
     }, 10);
     if (!moveItem) {
-        AXUIElementPerformAction(trigRef, kAXPressAction);
+        smAction(trigRef, kAXPressAction);
         [NSThread sleepForTimeInterval:0.08];
         return NO;
     }
     AXUIElementRef moveRef = (__bridge AXUIElementRef)moveItem;
+    if (!smCanInteract()) return NO;
     AXUIElementSetAttributeValue(moveRef, kAXFocusedAttribute, kCFBooleanTrue);
-    AXUIElementPerformAction(moveRef, kAXPressAction);
+    smAction(moveRef, kAXPressAction);
     id targetItem = smFindMenuItem(app, path, ^BOOL(AXUIElementRef e) {
         return smIsTargetSection(e, sectionName);
     }, 12);
     if (!targetItem) {
-        AXUIElementPerformAction(moveRef, kAXShowMenuAction);
+        smAction(moveRef, kAXShowMenuAction);
         targetItem = smFindMenuItem(app, path, ^BOOL(AXUIElementRef e) {
             return smIsTargetSection(e, sectionName);
         }, 8);
     }
     if (!targetItem) {
-        AXUIElementPerformAction(trigRef, kAXPressAction);
+        smAction(trigRef, kAXPressAction);
         return NO;
     }
-    return AXUIElementPerformAction((__bridge AXUIElementRef)targetItem, kAXPressAction) == kAXErrorSuccess;
+    return smAction((__bridge AXUIElementRef)targetItem, kAXPressAction) == kAXErrorSuccess;
 }
 
 int clawkit_claude_ax_trusted(void) {
@@ -242,7 +257,7 @@ int clawkit_claude_ax_trusted(void) {
 int clawkit_claude_move_to_section(const char *sessionId, const char *sessionTitle, const char *sectionName) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) return 1;
-        if (smScreenIsLocked()) return 2;
+        if (!smCanInteract()) return 2;
         if (!sessionId || !sessionTitle || !sectionName) return 3;
         NSString *sid = [NSString stringWithUTF8String:sessionId];
         NSString *title = [NSString stringWithUTF8String:sessionTitle];
@@ -257,7 +272,7 @@ int clawkit_claude_move_to_section(const char *sessionId, const char *sessionTit
         BOOL openedSidebar = NO;
         BOOL enabledAx = NO;
         for (NSUInteger attempt = 0; attempt < 26; attempt++) {
-            if (smScreenIsLocked()) { code = 2; break; }
+            if (!smCanInteract()) { code = 2; break; }
             id win = nil;
             id page = smTargetWindowAndPage(app, path, &win);
             if (!page) {
@@ -271,7 +286,7 @@ int clawkit_claude_move_to_section(const char *sessionId, const char *sessionTit
             if (!openedSidebar) {
                 NSArray *showBtns = smMatches(@[page], ^BOOL(AXUIElementRef e) { return smIsShowSidebar(e); });
                 if (showBtns.count == 1) {
-                    AXUIElementPerformAction((__bridge AXUIElementRef)showBtns.firstObject, kAXPressAction);
+                    smAction((__bridge AXUIElementRef)showBtns.firstObject, kAXPressAction);
                     openedSidebar = YES;
                     [NSThread sleepForTimeInterval:0.18];
                     page = smTargetWindowAndPage(app, path, &win);
@@ -298,24 +313,20 @@ int clawkit_claude_move_to_section(const char *sessionId, const char *sessionTit
                 [NSThread sleepForTimeInterval:0.12];
                 continue;
             }
-            BOOL moved = NO;
-            for (id trigger in candidates) {
-                if (smTryTrigger(app, path, trigger, section)) {
-                    moved = YES;
-                    break;
-                }
-            }
+            NSOrderedSet *unique = [NSOrderedSet orderedSetWithArray:candidates];
+            if (unique.count != 1) { code = 3; break; }
+            BOOL moved = smTryTrigger(app, path, unique.firstObject, section);
             code = moved ? 0 : 3;
             if (moved) break;
             [NSThread sleepForTimeInterval:0.1];
         }
-        if (openedSidebar) {
+        if (openedSidebar && smCanInteract()) {
             id win = nil;
             id page = smTargetWindowAndPage(app, path, &win);
             if (page) {
                 NSArray *hideBtns = smMatches(@[page], ^BOOL(AXUIElementRef e) { return smIsHideSidebar(e); });
                 if (hideBtns.count == 1) {
-                    AXUIElementPerformAction((__bridge AXUIElementRef)hideBtns.firstObject, kAXPressAction);
+                    smAction((__bridge AXUIElementRef)hideBtns.firstObject, kAXPressAction);
                 }
             }
         }

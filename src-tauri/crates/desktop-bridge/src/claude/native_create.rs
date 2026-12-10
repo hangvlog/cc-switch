@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn clean_title(text: &str) -> String {
+pub(super) fn clean_title(text: &str) -> String {
     let cleaned: String = text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -80,6 +80,11 @@ impl Claude {
         let sid = id;
         let thread = format!("local_{sid}");
         let existing = index::find_transcript(&self.paths, sid, cwd);
+        // Another create may have completed while this caller waited on the mutex.
+        if super::pending_sync::headless_request(&self.paths, id)?.is_some() {
+            drop(_guard);
+            return self.create_headless(id, cwd, target_group, msg, gateway, model);
+        }
         let has_state = existing.is_some()
             || index::creation_writer(&self.paths, sid)?.is_some()
             || index::imported_session(&self.paths, sid)?.is_some();
@@ -133,7 +138,7 @@ impl Claude {
             native_approval::prepare(&self.paths, cwd, sid)?;
         }
         let seed_title = clean_title(&msg.text);
-        if !has_state {
+        if existing.is_none() && index::creation_writer(&self.paths, sid)?.is_none() && index::imported_session(&self.paths,sid)?.is_none() {
             let launch = self.launch(
                 gateway,
                 cwd,
@@ -144,6 +149,10 @@ impl Claude {
             )?;
             seed(launch, sid, &seed_title)?;
         }
+        if index::imported_session(&self.paths, sid)?.is_none() {
+            super::pending_sync::enqueue(&self.paths, sid, cwd, &seed_title, group_id, target_group.map(|g| g.1), false)?;
+            self.sync_wake.notify();
+        }
         let mut may_open = true;
         #[cfg(target_os = "macos")]
         let mut ui_guard: Option<super::native_mode::UiGuard> = None;
@@ -152,7 +161,7 @@ impl Claude {
         let end = Instant::now() + Duration::from_secs(12);
         let (mut live, session) = loop {
             let session = index::imported_session(&self.paths, sid)?;
-            if session.as_ref().is_some_and(|s| s.cwd != cwd || s.archived) {
+            if session.as_ref().is_some_and(|s| s.id != thread || s.cwd != cwd || s.archived) {
                 return Err("Claude 桌面的会话与手机请求不匹配，首条消息尚未发送".into());
             }
             if session.is_some() && session_seen_at.is_none() {
@@ -176,6 +185,7 @@ impl Claude {
                     #[cfg(target_os = "macos")]
                     {
                         let mut guard = super::native_mode::UiGuard::capture();
+                        if !guard.can_navigate() { return Err("Claude 窗口已切换，首条消息尚未发送，可用同一请求重试".into()); }
                         (self.adopter)(sid)?;
                         guard.mark_navigated(thread.clone());
                         ui_guard = Some(guard);
@@ -220,10 +230,10 @@ impl Claude {
         }
         #[cfg(target_os = "macos")]
         if let Some((gid, section_name)) = target_group {
-            if super::native_mode::assign_section(&self.paths, &session, gid, section_name, &seed_title, opened_here).is_err() {
+            if super::native_mode::assign_section(&self.paths, &session, gid, &seed_title, opened_here).is_err() {
                 // Never abort sending the user's message after the native session is ready;
                 // defer the sidebar section move so the background reconciler finishes it cleanly.
-                let _ = super::pending_sync::enqueue(
+                super::pending_sync::enqueue(
                     &self.paths,
                     sid,
                     cwd,
@@ -231,7 +241,7 @@ impl Claude {
                     Some(gid),
                     Some(section_name),
                     false,
-                );
+                )?;
                 self.sync_wake.notify();
             }
         }
@@ -352,24 +362,30 @@ impl Claude {
         model: &str,
     ) -> Result<Value, String> {
         let _guard = self.create_lock.lock().map_err(|_| "会话创建状态不可用")?;
-        if let Some(receipt) = self.turns.receipt(id) {
-            return Ok(receipt);
-        }
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(msg.content().to_string().as_bytes()));
         let group_id = target_group.map(|(gid, _)| gid);
-        let registered = index::read_registry(&self.paths)
-            .iter()
-            .any(|e| e["cliSessionId"] == id);
-        if registered {
-            let thread_id = if index::imported_session(&self.paths, id)?.is_some() {
-                format!("local_{id}")
-            } else {
-                format!("cli:{id}")
-            };
+        if let Some(previous) = super::pending_sync::headless_request(&self.paths, id)? {
+            if previous.cwd != cwd || previous.digest != digest || previous.group_id.as_deref() != group_id {
+                return Err("此发送编号已用于另一条消息或项目".into());
+            }
+            if let Some(receipt) = self.turns.receipt(id) { return Ok(receipt); }
+            if !previous.accepted && !index::find_transcript(&self.paths, id, cwd).is_some_and(|f| inbox::recorded(&f, id)) {
+                return Err("上次发送状态尚未确认，请核实转录后再发送".into());
+            }
+            let thread = index::imported_session(&self.paths, id)?.map(|s| s.id).unwrap_or_else(|| format!("cli:{id}"));
+            return Ok(json!({"threadId":thread,"turnId":id,"groupId":group_id,"accepted":true}));
+        }
+        if let Some(legacy) = index::legacy_registry(&self.paths)?.iter().find(|e| e["cliSessionId"] == id) {
+            if legacy["cwd"] != cwd { return Err("此发送编号已用于另一项目".into()); }
+            if let Some(receipt) = self.turns.receipt(id) { return Ok(receipt); }
+            let thread_id = index::imported_session(&self.paths, id)?.map(|s| s.id).unwrap_or_else(|| format!("cli:{id}"));
             let receipt = json!({"threadId":thread_id,"turnId":id,"groupId":group_id,"accepted":true});
             self.turns.remember(id, &receipt);
             return Ok(receipt);
         }
-        if index::find_transcript(&self.paths, id, cwd).is_some() {
+        if index::find_transcript(&self.paths, id, cwd).is_some()
+            || index::creation_writer(&self.paths, id)?.is_some() || index::imported_session(&self.paths,id)?.is_some() {
             return Err("此请求编号已被其他 Claude 会话使用".into());
         }
         let title = clean_title(&msg.text);
@@ -400,26 +416,11 @@ impl Claude {
         let after: runner::AfterExit = Box::new(move || {
             wake.notify();
         });
-        let mut receipt = self.turns.start(
-            &self.events,
-            id,
-            &thread_id,
-            queued_msg,
-            launch,
-            resume_launch,
-            Some(after),
-        )?;
-        let _ = index::remember(&self.paths, id, cwd, model, &title, group_id);
-        let _ = super::pending_sync::enqueue(
-            &self.paths,
-            id,
-            cwd,
-            &title,
-            group_id,
-            target_group.map(|(_, name)| name),
-            needs_bypass,
-        );
+        super::pending_sync::stage_headless(&self.paths, id, cwd, model, &title, target_group, needs_bypass, &digest)?;
+        let started = self.turns.start(&self.events, id, &thread_id, queued_msg, launch, resume_launch, Some(after));
         self.sync_wake.notify();
+        super::pending_sync::finish_headless(&self.paths, id, started.is_ok())?;
+        let mut receipt = started?;
         receipt["groupId"] = json!(group_id);
         self.turns.remember(id, &receipt);
         Ok(receipt)
@@ -429,6 +430,10 @@ impl Claude {
 pub(super) fn delivery_not_sent(paths: &super::Paths, sid: &str) -> bool {
     if !index::is_uuid(sid) {
         return true;
+    }
+    match super::pending_sync::headless_request(paths, sid) {
+        Ok(Some(_)) | Err(_) => return false,
+        Ok(None) => (),
     }
     if index::read_registry(paths)
         .iter()
