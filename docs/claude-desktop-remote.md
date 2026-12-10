@@ -210,6 +210,13 @@ Claude Code CLI（如 `2.1.335`）对所有经本地 UDS 收件箱投递的消�
 - **消除 `claude/*` 阻塞全局桥接锁**：`desktop_remote.rs` 将全部 `claude/*` RPC 移出全局 `bridge.lock()`，改为专用 `claude_read_slots` / `claude_write_slots` 并发执行，彻底避免耗时 `claude/thread/create` 阻塞 `initialize` 握手或 Codex RPC 导致手机 12 秒超时断连。
 - **辅助功能与容错加固**：`permission_selector.m` / `sidebar_mover.m` 新增锁屏秒退、支持多标签/分屏窗口（`pages.count >= 1`）、BFS 节点上限提升至 20000 并跳过静态文本/图片叶节点；分组迁移失败降级入队后台补齐而不中断消息投递；模型 `[1m]` 后缀对称归一化；UDS 写入 socket 过期时若原进程已退出自动平滑回退 CLI `--resume`；`claude/*` 错误准确返回 `data.notSent`，并补齐 `desktop.queue` 结构化排队列表与 `canonicalId` 字段。
 
+### 修复 Claude Desktop 冷启动无障碍树未激活导致手机会话不可见（3.20.30）
+
+Claude Desktop（Electron）每次新启动后默认关闭 Chromium 无障碍树（`AXManualAccessibility = 0`，且写入 `true` 后读取仍返回 `0`，首次构建 `AXWebArea` 需约 1.5–2 秒）。此前 `clawkit_claude_ui_ready()` 未触发 `AXManualAccessibility`，导致 Claude 桌面端重启后窗口仅暴露 15 个空容器节点、0 个 `AXWebArea`，使 `ui_ready()` 永久返回 `false`：一方面手机新建被迫全部降级走无界面 CLI，另一方面 `pending_sync` 后台同步器每 3 秒因 `!ui_ready()` 提前返回、长期卡在 `attempts = 0` 永不导入，超过 24 小时还会被静默清理。
+
+- **按需自动激活 Electron 无障碍树**：`permission_selector.m` 新增 `waitForMainAppWebArea()`，先走 `<20ms` 快路径；仅当存在可见非最小化 Claude 窗口却尚无 `AXWebArea` 时，向应用设置 `AXManualAccessibility = true` 并按 Claude PID 限频（15 秒冷却）等待最多 2.5 秒（锁屏或隐藏立即中止）；`capture_ui`、`restore_ui`、`pickMode` 与 `sidebar_mover.m` 同步补齐无障碍激活回退。
+- **消除 `WakeSignal` 并发丢唤醒并延长离线同步窗口**：将 `WakeSignal` 的 `notified` 与 `has_pending` 收口到同一互斥锁内，避免 `reconcile_pass()` 返回与并发 `notify()` 交错导致同步线程永久挂起；`pending_sync` 保留时长由 24 小时提升至 14 天，覆盖跨天/周末锁屏；无界面创建统一折叠多行标题空白，与 Claude 桌面端侧栏标题规范一致。
+
 
 
 

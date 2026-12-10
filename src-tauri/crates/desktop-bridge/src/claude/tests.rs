@@ -786,3 +786,59 @@ done
     let after = f.claude.dispatch("claude/thread/read", &json!({"threadId":LOCAL_ID})).unwrap();
     assert!(after["thread"]["desktop"]["queue"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn pending_sync_wake_signal_preserves_concurrent_notify_and_survives_multi_day_lock() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let wake = pending_sync::WakeSignal::default();
+    wake.notify();
+    // Simulate reconcile_pass returning false after a concurrent notify() arrived:
+    // has_pending must stay armed so the reconciler never goes back to indefinite sleep.
+    wake.finish_pass(false);
+    assert!(wake.is_pending());
+
+    let mut f = fixture();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let tx_dir = f.root.path().join("claude-home/projects").join(index::encode_project(&f.cwd));
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(
+        tx_dir.join(format!("{sid}.jsonl")),
+        json!({"type":"user","uuid":"u-old","parentUuid":null,"message":{"role":"user","content":"multi-day"}}).to_string() + "\n",
+    )
+    .unwrap();
+    pending_sync::enqueue(&f.claude.paths, &sid, &f.cwd, "多日锁屏会话", None, None, false).unwrap();
+    // Backdate created_at by 48 hours (exceeded old 24h TTL, within new 14d TTL).
+    let db = rusqlite::Connection::open(native_approval::database(&f.claude.paths)).unwrap();
+    let two_days_ago = (crate::now_ms() / 1000) as i64 - 48 * 3600;
+    db.execute("UPDATE pending_sync SET created_at=?1 WHERE session=?2", rusqlite::params![two_days_ago, sid]).unwrap();
+    drop(db);
+
+    let unlocked = Arc::new(AtomicBool::new(true));
+    let unlocked_probe = unlocked.clone();
+    f.claude.set_ui_ready(Arc::new(move || unlocked_probe.load(Ordering::SeqCst)));
+    let adopted = Arc::new(AtomicUsize::new(0));
+    let adopted_count = adopted.clone();
+    let app_dir = f.root.path().join("Claude-3p");
+    let cwd_clone = f.cwd.clone();
+    f.claude.set_adopter(Arc::new(move |s| {
+        adopted_count.fetch_add(1, Ordering::SeqCst);
+        let local = format!("local_{s}");
+        fs::write(
+            app_dir.join(format!("claude-code-sessions/acct/org/{local}.json")),
+            json!({"sessionId":local,"cliSessionId":s,"cwd":cwd_clone,"title":"多日锁屏会话",
+                "createdAt":1_793_347_500_000u64,"lastActivityAt":1_793_347_500_000u64,
+                "isArchived":false,"model":"claude-fable-5","permissionMode":"bypassPermissions"}).to_string(),
+        )
+        .unwrap();
+        Ok(())
+    }));
+
+    assert!(!f.claude.reconcile_pending_once());
+    assert_eq!(adopted.load(Ordering::SeqCst), 1);
+    assert!(!pending_sync::has_any(&f.claude.paths));
+}
+

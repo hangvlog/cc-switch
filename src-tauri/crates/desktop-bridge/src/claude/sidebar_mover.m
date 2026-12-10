@@ -53,6 +53,11 @@ static NSArray *smMatches(NSArray *roots, BOOL (^predicate)(AXUIElementRef)) {
     return found;
 }
 
+static void smEnableElectronAccessibility(AXUIElementRef app) {
+    if (!app) return;
+    AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+}
+
 static id smTargetWindowAndPage(AXUIElementRef app, NSString *path, id *outWin) {
     BOOL (^matchPath)(NSURL *) = ^BOOL(NSURL *url) {
         return [url.scheme isEqual:@"app"] && [url.host isEqual:@"localhost"] && [url.path isEqual:path];
@@ -250,12 +255,17 @@ int clawkit_claude_move_to_section(const char *sessionId, const char *sessionTit
         NSString *path = [@"/epitaxy/" stringByAppendingString:sid];
         int code = 2;
         BOOL openedSidebar = NO;
-        for (NSUInteger attempt = 0; attempt < 16; attempt++) {
+        BOOL enabledAx = NO;
+        for (NSUInteger attempt = 0; attempt < 26; attempt++) {
             if (smScreenIsLocked()) { code = 2; break; }
             id win = nil;
             id page = smTargetWindowAndPage(app, path, &win);
             if (!page) {
-                [NSThread sleepForTimeInterval:0.09];
+                if (!enabledAx) {
+                    smEnableElectronAccessibility(app);
+                    enabledAx = YES;
+                }
+                [NSThread sleepForTimeInterval:0.1];
                 continue;
             }
             if (!openedSidebar) {

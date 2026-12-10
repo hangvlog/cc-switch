@@ -101,6 +101,20 @@ static id targetPage(AXUIElementRef app, NSString *path) {
     return nil;
 }
 
+static void enableElectronAccessibility(AXUIElementRef app) {
+    if (!app) return;
+    AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+}
+
+static BOOL hasVisibleWindow(AXUIElementRef app) {
+    for (id win in claudeWindows(app)) {
+        if (![attribute((__bridge AXUIElementRef)win, kAXMinimizedAttribute) boolValue]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static id findMainAppWebArea(AXUIElementRef app, id *outWindow) {
     BOOL (^isAppPage)(NSURL *) = ^BOOL(NSURL *url) {
         return [url.scheme isEqual:@"app"] && [url.host isEqual:@"localhost"] && url.path.length > 0;
@@ -111,6 +125,48 @@ static id findMainAppWebArea(AXUIElementRef app, id *outWindow) {
             if (outWindow) *outWindow = win;
             return page;
         }
+    }
+    return nil;
+}
+
+// Electron lazily disables Blink's accessibility tree on every fresh launch
+// until a client sets AXManualAccessibility=true, and AXManualAccessibility
+// still reads back 0 afterward. Try the fast path first; only bootstrap when a
+// visible window exposes no AXWebArea yet, rate-limited per Claude PID.
+static id waitForMainAppWebArea(AXUIElementRef app, NSRunningApplication *claudeApp, id *outWindow, BOOL allowBootstrap) {
+    id page = findMainAppWebArea(app, outWindow);
+    if (page || !allowBootstrap || !claudeApp || claudeApp.isHidden || screenIsLocked()) {
+        return page;
+    }
+    if (!hasVisibleWindow(app)) {
+        return nil;
+    }
+    enableElectronAccessibility(app);
+    static NSObject *bootstrapLock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ bootstrapLock = [[NSObject alloc] init]; });
+    static pid_t lastPid = 0;
+    static CFAbsoluteTime lastAt = 0;
+    BOOL shouldPoll = NO;
+    pid_t pid = claudeApp.processIdentifier;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    @synchronized(bootstrapLock) {
+        if (pid != lastPid || (now - lastAt) >= 15.0) {
+            lastPid = pid;
+            lastAt = now;
+            shouldPoll = YES;
+        }
+    }
+    if (!shouldPoll) {
+        return findMainAppWebArea(app, outWindow);
+    }
+    for (NSUInteger i = 0; i < 25; i++) {
+        [NSThread sleepForTimeInterval:0.1];
+        if (screenIsLocked() || claudeApp.isHidden || claudeApp.terminated) {
+            return nil;
+        }
+        page = findMainAppWebArea(app, outWindow);
+        if (page) return page;
     }
     return nil;
 }
@@ -163,13 +219,17 @@ static int pickMode(AXUIElementRef app, NSString *path) {
     NSArray *modes = @[@"Accept edits", @"Accept", @"Ask permissions", @"Manual", @"Manually approve", @"Auto",
                        @"Automatically approve", @"Plan", @"Plan mode", @"Don’t ask", @"Don't ask",
                        @"接受编辑", @"自动接受编辑", @"手动", @"自动", @"计划", @"接受編輯", @"手動", @"自動", @"計畫"];
-    BOOL opened = NO, selected = NO, confirmed = NO;
-    for (NSUInteger attempt = 0; attempt < 28; attempt++) {
+    BOOL opened = NO, selected = NO, confirmed = NO, enabledAx = NO;
+    for (NSUInteger attempt = 0; attempt < 34; attempt++) {
         @autoreleasepool {
             if (screenIsLocked()) return 2;
             id page = targetPage(app, path);
             if (!page) {
                 if (opened) return 2;
+                if (!enabledAx) {
+                    enableElectronAccessibility(app);
+                    enabledAx = YES;
+                }
             } else {
                 NSArray *controls = matches(@[page], ^BOOL(AXUIElementRef e) {
                     return roleIs(e, @"AXPopUpButton") || roleIs(e, @"AXMenuButton") || roleIs(e, @"AXMenuItem") ||
@@ -252,11 +312,11 @@ void *clawkit_claude_capture_ui(void) {
         snap.claudeWasFrontmost = [frontBundle isEqual:@"com.anthropic.claudefordesktop"];
         snap.claudeWasHidden = claudeApp.isHidden;
         AXUIElementRef ax = AXUIElementCreateApplication(claudeApp.processIdentifier);
-        AXUIElementSetMessagingTimeout(ax, 0.4);
+        AXUIElementSetMessagingTimeout(ax, 0.5);
         id focusedWin = attribute(ax, kAXFocusedWindowAttribute);
         if (focusedWin && roleIs((__bridge AXUIElementRef)focusedWin, @"AXWindow"))
             snap.focusedWindowTitle = attribute((__bridge AXUIElementRef)focusedWin, kAXTitleAttribute);
-        id mainWin = nil, mainPage = findMainAppWebArea(ax, &mainWin);
+        id mainWin = nil, mainPage = waitForMainAppWebArea(ax, claudeApp, &mainWin, YES);
         if (mainWin) snap.mainWindowWasMinimized = [attribute((__bridge AXUIElementRef)mainWin, kAXMinimizedAttribute) boolValue];
         if (mainPage) {
             NSURL *url = attribute((__bridge AXUIElementRef)mainPage, kAXURLAttribute);
@@ -299,6 +359,10 @@ int clawkit_claude_restore_ui(void *rawSnapshot, const char *importedSessionId) 
         if (snap.mainSessionPath.length > 0 && ![snap.mainSessionPath isEqual:importedPath]) {
             id mainWin = nil;
             id curPage = findMainAppWebArea(ax, &mainWin);
+            if (!curPage) {
+                enableElectronAccessibility(ax);
+                curPage = findMainAppWebArea(ax, &mainWin);
+            }
             NSURL *curUrl = curPage ? attribute((__bridge AXUIElementRef)curPage, kAXURLAttribute) : nil;
             if (![curUrl.path isEqual:snap.mainSessionPath]) {
                 BOOL reached = pressBackButton(ax, mainWin) && waitForMainPath(ax, snap.mainSessionPath);
@@ -406,9 +470,9 @@ int clawkit_claude_ui_ready(void) {
         NSRunningApplication *claudeApp = apps.firstObject;
         if (claudeApp.isHidden) return 0;
         AXUIElementRef ax = AXUIElementCreateApplication(claudeApp.processIdentifier);
-        AXUIElementSetMessagingTimeout(ax, 0.35);
+        AXUIElementSetMessagingTimeout(ax, 0.5);
         id mainWin = nil;
-        id page = findMainAppWebArea(ax, &mainWin);
+        id page = waitForMainAppWebArea(ax, claudeApp, &mainWin, YES);
         BOOL ready = page != nil && (!mainWin || ![attribute((__bridge AXUIElementRef)mainWin, kAXMinimizedAttribute) boolValue]);
         CFRelease(ax);
         return ready ? 1 : 0;

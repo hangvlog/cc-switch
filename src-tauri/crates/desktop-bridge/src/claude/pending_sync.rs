@@ -14,15 +14,12 @@ use std::{
     collections::HashMap,
     fs,
     os::unix::fs::OpenOptionsExt,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
-    },
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
 const MAX_ATTEMPTS: i64 = 20;
-const MAX_AGE_SECS: i64 = 24 * 3600;
+const MAX_AGE_SECS: i64 = 14 * 24 * 3600;
 const MISSING_TRANSCRIPT_GRACE_SECS: i64 = 600;
 
 #[derive(Clone, Debug)]
@@ -39,38 +36,68 @@ pub(super) struct PendingEntry {
 }
 
 #[derive(Default)]
+struct WakeState {
+    notified: bool,
+    has_pending: bool,
+}
+
+#[derive(Default)]
 pub(super) struct WakeSignal {
-    notified: Mutex<bool>,
-    has_pending: AtomicBool,
+    state: Mutex<WakeState>,
     cv: Condvar,
 }
 
 impl WakeSignal {
     pub fn seed(&self, pending: bool) {
-        self.has_pending.store(pending, Ordering::Release);
-        if pending {
-            if let Ok(mut guard) = self.notified.lock() { *guard = true; self.cv.notify_all(); }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.has_pending = pending;
+            if pending {
+                guard.notified = true;
+                self.cv.notify_all();
+            }
         }
     }
 
     pub fn notify(&self) {
-        self.has_pending.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.notified.lock() { *guard = true; self.cv.notify_all(); }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.has_pending = true;
+            guard.notified = true;
+            self.cv.notify_all();
+        }
     }
 
-    pub fn clear_pending(&self) { self.has_pending.store(false, Ordering::Release); }
+    pub fn finish_pass(&self, has_more: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            if has_more {
+                guard.has_pending = true;
+            } else if !guard.notified {
+                // Keep pending armed if a concurrent notify() arrived while the pass was finishing.
+                guard.has_pending = false;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pending(&self) -> bool {
+        self.state.lock().map(|g| g.has_pending).unwrap_or(false)
+    }
 
     fn wait_next(&self, poll: Duration) {
-        let Ok(mut guard) = self.notified.lock() else { std::thread::sleep(poll); return; };
-        if *guard { *guard = false; return; }
-        if !self.has_pending.load(Ordering::Acquire) {
-            while !*guard && !self.has_pending.load(Ordering::Acquire) {
-                guard = match self.cv.wait(guard) { Ok(g) => g, Err(_) => return };
-            }
-            *guard = false;
+        let Ok(mut guard) = self.state.lock() else { std::thread::sleep(poll); return; };
+        if guard.notified {
+            guard.notified = false;
             return;
         }
-        if let Ok((mut g, _)) = self.cv.wait_timeout(guard, poll) { *g = false; }
+        if !guard.has_pending {
+            while !guard.notified && !guard.has_pending {
+                guard = match self.cv.wait(guard) { Ok(g) => g, Err(_) => return };
+            }
+            guard.notified = false;
+            return;
+        }
+        if let Ok((mut g, _)) = self.cv.wait_timeout(guard, poll) {
+            g.notified = false;
+        }
     }
 }
 
@@ -381,8 +408,6 @@ pub(super) fn spawn_reconciler(
     std::thread::spawn(move || loop {
         wake.wait_next(Duration::from_secs(3));
         let more = reconcile_pass(&paths, &turns, &events, &create_lock, &adopter, &ui_ready);
-        if !more {
-            wake.clear_pending();
-        }
+        wake.finish_pass(more);
     });
 }

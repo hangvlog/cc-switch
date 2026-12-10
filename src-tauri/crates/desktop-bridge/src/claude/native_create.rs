@@ -9,6 +9,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn clean_title(text: &str) -> String {
+    let cleaned: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(60)
+        .collect();
+    if cleaned.is_empty() {
+        "图片".to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn seed(launch: runner::Launch, sid: &str, title: &str) -> Result<(), String> {
     let mut process = Command::new(launch.cli)
         .args(launch.args)
@@ -116,16 +132,7 @@ impl Claude {
         if owned {
             native_approval::prepare(&self.paths, cwd, sid)?;
         }
-        let seed_title: String = msg
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(60)
-            .collect();
-        let seed_title = if seed_title.is_empty() { "图片".to_string() } else { seed_title };
+        let seed_title = clean_title(&msg.text);
         if !has_state {
             let launch = self.launch(
                 gateway,
@@ -365,10 +372,7 @@ impl Claude {
         if index::find_transcript(&self.paths, id, cwd).is_some() {
             return Err("此请求编号已被其他 Claude 会话使用".into());
         }
-        let title = super::projection::truncate(
-            if msg.text.is_empty() { "图片" } else { &msg.text },
-            60,
-        );
+        let title = clean_title(&msg.text);
         let _ = native_approval::prepare(&self.paths, cwd, id);
         let mut launch = self.launch(gateway, cwd, ["--session-id", id], model, None, None)?;
         launch.args.push("--name".into());
