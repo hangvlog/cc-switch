@@ -138,6 +138,7 @@ impl Claude {
             native_approval::prepare(&self.paths, cwd, sid)?;
         }
         let seed_title = clean_title(&msg.text);
+        let mut seed_result = Ok(());
         if existing.is_none() && index::creation_writer(&self.paths, sid)?.is_none() && index::imported_session(&self.paths,sid)?.is_none() {
             let launch = self.launch(
                 gateway,
@@ -147,12 +148,20 @@ impl Claude {
                 None,
                 None,
             )?;
-            seed(launch, sid, &seed_title)?;
+            seed_result = seed(launch, sid, &seed_title);
+            // A failed (or timed-out) CLI may already have flushed /rename.
+            // Keep its import intent without treating the real message as sent.
+            if let Err(error) = &seed_result {
+                if index::find_transcript(&self.paths, sid, cwd).is_none() {
+                    return Err(error.clone());
+                }
+            }
         }
         if index::imported_session(&self.paths, sid)?.is_none() {
             super::pending_sync::enqueue(&self.paths, sid, cwd, &seed_title, group_id, target_group.map(|g| g.1), false)?;
             self.sync_wake.notify();
         }
+        seed_result?;
         let mut may_open = true;
         #[cfg(target_os = "macos")]
         let mut ui_guard: Option<super::native_mode::UiGuard> = None;

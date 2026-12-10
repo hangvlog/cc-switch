@@ -941,6 +941,30 @@ printf '%s\n' "$line" > '{}/'"$2".jsonl
 }
 
 #[test]
+fn failed_seed_retains_only_a_transcript_that_was_actually_created() {
+    let mut f = fixture();
+    let dir = f.claude.paths.claude_home.join("projects").join(index::encode_project(&f.cwd));
+    for writes in [false, true] {
+        let cli = f.root.path().join(format!("failed-seed-{writes}"));
+        let record = if writes { format!(r#"printf '%s\n' "$line" > '{}/'"$2".jsonl"#, dir.display()) } else { String::new() };
+        fs::write(&cli, format!(r#"#!/bin/sh
+while [ "$1" != --session-id ]; do shift; done
+read line
+{record}
+exit 1
+"#)).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        f.claude.paths.cli_override = Some(cli);
+        let sid = uuid::Uuid::new_v4().to_string();
+        let params = json!({"cwd":f.cwd,"requestId":sid,"text":"real message"});
+        assert!(f.claude.dispatch("claude/thread/create",&params).unwrap_err().contains("初始化"));
+        assert!(f.claude.request_not_sent("claude/thread/create",&params));
+        assert_eq!(dir.join(format!("{sid}.jsonl")).exists(), writes);
+        assert_eq!(pending_sync::has_any(&f.claude.paths), writes);
+    }
+}
+
+#[test]
 fn failed_queue_write_precedes_any_headless_cli_delivery() {
     let mut f = fixture();
     f.claude.set_ui_ready(Arc::new(|| false));
