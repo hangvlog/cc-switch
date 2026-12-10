@@ -4,6 +4,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import "foreground.h"
 
 static BOOL smScreenIsLocked(void) {
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
@@ -13,7 +14,7 @@ static BOOL smScreenIsLocked(void) {
         id onConsole = session[@"kCGSSessionOnConsoleKey"];
         if ([onConsole respondsToSelector:@selector(boolValue)] && ![onConsole boolValue]) return YES;
     }
-    NSString *frontBundle = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier;
+    NSString *frontBundle = [NSRunningApplication runningApplicationWithProcessIdentifier:ckFrontPid()].bundleIdentifier;
     return [frontBundle isEqual:@"com.apple.loginwindow"] ||
            [frontBundle isEqual:@"com.apple.ScreenSaver.Engine"];
 }
@@ -26,7 +27,7 @@ static id smAttribute(AXUIElementRef element, CFStringRef key) {
 }
 
 static BOOL smCanInteract(void) {
-    return !smScreenIsLocked() && [NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqual:@"com.anthropic.claudefordesktop"];
+    return !smScreenIsLocked() && ckClaudeIsFront();
 }
 
 static AXError smAction(AXUIElementRef e, CFStringRef action) {

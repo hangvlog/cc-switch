@@ -5,6 +5,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import "foreground.h"
 
 static BOOL screenIsLocked(void) {
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
@@ -14,7 +15,7 @@ static BOOL screenIsLocked(void) {
         id onConsole = session[@"kCGSSessionOnConsoleKey"];
         if ([onConsole respondsToSelector:@selector(boolValue)] && ![onConsole boolValue]) return YES;
     }
-    NSString *frontBundle = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier;
+    NSString *frontBundle = [NSRunningApplication runningApplicationWithProcessIdentifier:ckFrontPid()].bundleIdentifier;
     return [frontBundle isEqual:@"com.apple.loginwindow"] ||
            [frontBundle isEqual:@"com.apple.ScreenSaver.Engine"];
 }
@@ -95,7 +96,7 @@ static id findWebArea(id window, BOOL (^urlPredicate)(NSURL *)) {
 }
 
 static BOOL claudeIsFrontmost(void) {
-    return !screenIsLocked() && [NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqual:@"com.anthropic.claudefordesktop"];
+    return !screenIsLocked() && ckClaudeIsFront();
 }
 
 static id targetPage(AXUIElementRef app, NSString *path) {
@@ -155,9 +156,8 @@ static id findMainAppWebArea(AXUIElementRef app, id *outWindow) {
 // visible window exposes no AXWebArea yet, rate-limited per Claude PID.
 static id waitForMainAppWebArea(AXUIElementRef app, NSRunningApplication *claudeApp, id *outWindow, BOOL allowBootstrap) {
     id page = findMainAppWebArea(app, outWindow);
-    if (page || !allowBootstrap || !claudeApp || !claudeApp.active || claudeApp.isHidden || screenIsLocked()) {
-        return page;
-    }
+    if (!claudeApp || ckFrontPid() != claudeApp.processIdentifier || !ckAppVisible(app) || screenIsLocked()) return nil;
+    if (page || !allowBootstrap) return page;
     if (!hasVisibleWindow(app)) {
         return nil;
     }
@@ -183,7 +183,7 @@ static id waitForMainAppWebArea(AXUIElementRef app, NSRunningApplication *claude
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2.5;
     while (NSProcessInfo.processInfo.systemUptime < deadline) {
         [NSThread sleepForTimeInterval:0.1];
-        if (screenIsLocked() || !claudeApp.active || claudeApp.isHidden || claudeApp.terminated) {
+        if (screenIsLocked() || ckFrontPid() != claudeApp.processIdentifier || !ckAppVisible(app)) {
             return nil;
         }
         page = findMainAppWebArea(app, outWindow);
@@ -324,14 +324,14 @@ static void openDeepLinkBackground(NSString *url) {
 void *clawkit_claude_capture_ui(void) {
     @autoreleasepool {
         if (!AXIsProcessTrusted() || screenIsLocked()) return NULL;
-        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        NSRunningApplication *front = [NSRunningApplication runningApplicationWithProcessIdentifier:ckFrontPid()];
         NSString *frontBundle = front.bundleIdentifier;
         NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.anthropic.claudefordesktop"];
         if (apps.count != 1) return NULL;
         NSRunningApplication *claudeApp = apps.firstObject;
         ClawKitUiSnapshot *snap = [[ClawKitUiSnapshot alloc] init];
         snap.frontmostPid = front ? front.processIdentifier : 0;
-        if (![frontBundle isEqual:@"com.anthropic.claudefordesktop"] || !claudeApp.active) return NULL;
+        if (![frontBundle isEqual:@"com.anthropic.claudefordesktop"] || ckFrontPid() != claudeApp.processIdentifier) return NULL;
         AXUIElementRef ax = AXUIElementCreateApplication(claudeApp.processIdentifier);
         AXUIElementSetMessagingTimeout(ax, 1.0);
         id focusedWin = attribute(ax, kAXFocusedWindowAttribute);
@@ -368,7 +368,7 @@ int clawkit_claude_restore_ui(void *rawSnapshot, const char *importedSessionId) 
     @autoreleasepool {
         ClawKitUiSnapshot *snap = (__bridge_transfer ClawKitUiSnapshot *)rawSnapshot;
         if (!AXIsProcessTrusted() || !claudeIsFrontmost()) return 1;
-        NSRunningApplication *active = NSWorkspace.sharedWorkspace.frontmostApplication;
+        NSRunningApplication *active = [NSRunningApplication runningApplicationWithProcessIdentifier:ckFrontPid()];
         if (active.processIdentifier != snap.frontmostPid || !importedSessionId) return 2;
         AXUIElementRef ax = AXUIElementCreateApplication(active.processIdentifier);
         AXUIElementSetMessagingTimeout(ax, 1.0);
@@ -420,7 +420,7 @@ int clawkit_claude_ui_ready(void) {
         NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.anthropic.claudefordesktop"];
         if (apps.count != 1) return 0;
         NSRunningApplication *claudeApp = apps.firstObject;
-        if (claudeApp.isHidden || !claudeApp.active) return 0;
+        if (ckFrontPid() != claudeApp.processIdentifier) return 0;
         AXUIElementRef ax = AXUIElementCreateApplication(claudeApp.processIdentifier);
         AXUIElementSetMessagingTimeout(ax, 1.0);
         id mainWin = nil;

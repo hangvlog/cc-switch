@@ -5,6 +5,8 @@ fn main() {
         }
         println!("cargo:rerun-if-changed=src/claude/permission_selector.m");
         println!("cargo:rerun-if-changed=src/claude/sidebar_mover.m");
+        println!("cargo:rerun-if-changed=src/claude/foreground.h");
+        println!("cargo:rustc-link-lib=framework=Carbon");
         cc::Build::new()
             .file("src/claude/permission_selector.m")
             .file("src/claude/sidebar_mover.m")
