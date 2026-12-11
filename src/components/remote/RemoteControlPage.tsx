@@ -16,6 +16,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { DesktopConnectionCard } from "@/components/remote/DesktopConnectionCard";
+import { ClaudePageBridgeCard } from "@/components/remote/ClaudePageBridgeCard";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { copyText } from "@/lib/clipboard";
 import { settingsApi } from "@/lib/api/settings";
@@ -196,6 +197,7 @@ export function RemoteControlPage() {
         </Button>
       </div>
       <DesktopConnectionCard />
+      <ClaudePageBridgeCard />
       <details
         onToggle={(event) => {
           if (event.currentTarget.open) void loadModelOptions();

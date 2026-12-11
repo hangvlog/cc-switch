@@ -7,7 +7,7 @@
 //! session is idle (so two writers never race), the reconciler adopts the
 //! session into Claude Desktop, restores Bypass permissions, and moves it into
 //! the requested sidebar section while preserving the user's active window.
-use super::{index, native_approval, runner, ClaudeEvents, Paths};
+use super::{index, native_approval, page_bridge::PageBridge, runner, ClaudeEvents, Paths};
 use serde_json::json;
 use std::{
     sync::{Arc, Condvar, Mutex},
@@ -114,6 +114,7 @@ pub(super) fn reconcile_pass(
     create_lock: &Mutex<()>,
     adopter: &super::Adopter,
     ui_ready: &dyn Fn() -> bool,
+    page_bridge: &PageBridge,
 ) -> bool {
     let Ok(entries) = list_all(paths) else { return true };
     if entries.is_empty() {
@@ -182,31 +183,53 @@ pub(super) fn reconcile_pass(
             Ok(Some(w)) if !need_import && w.host.as_deref() == Some(local_id.as_str()) && w.status == "idle" => (),
             _ => { remaining = true; continue; }
         }
-        if !ui_ready() {
+        let bridge_ready = page_bridge.is_connected();
+        if !bridge_ready && !ui_ready() {
             return true;
         }
         #[cfg(target_os = "macos")]
-        let mut ui_guard = super::native_mode::UiGuard::capture();
-        #[cfg(target_os = "macos")]
-        if !ui_guard.can_navigate() { return true; }
+        let mut ui_guard: Option<super::native_mode::UiGuard> = None;
         let mut opened_here = false;
         let mut session = imported;
         if session.is_none() {
-            if adopter(&entry.session).is_err() {
-                mark_attempt(paths, &entry.session, now);
-                remaining = true;
-                continue;
-            }
-            opened_here = true;
-            #[cfg(target_os = "macos")]
-            ui_guard.mark_navigated(local_id.clone());
-            let deadline = Instant::now() + Duration::from_secs(8);
-            while Instant::now() < deadline {
-                if let Ok(Some(found)) = index::imported_session(paths, &entry.session) {
-                    session = Some(found);
-                    break;
+            if bridge_ready && page_bridge.resume_cli_session(&entry.session).is_ok() {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    if let Ok(Some(found)) = index::imported_session(paths, &entry.session) {
+                        session = Some(found);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
                 }
-                std::thread::sleep(Duration::from_millis(150));
+            }
+            if session.is_none() {
+                if !ui_ready() {
+                    return true;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let guard = super::native_mode::UiGuard::capture();
+                    if !guard.can_navigate() { return true; }
+                    ui_guard = Some(guard);
+                }
+                if adopter(&entry.session).is_err() {
+                    mark_attempt(paths, &entry.session, now);
+                    remaining = true;
+                    continue;
+                }
+                opened_here = true;
+                #[cfg(target_os = "macos")]
+                if let Some(guard) = ui_guard.as_mut() {
+                    guard.mark_navigated(local_id.clone());
+                }
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    if let Ok(Some(found)) = index::imported_session(paths, &entry.session) {
+                        session = Some(found);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
             }
         }
         let Some(session) = session else {
@@ -227,18 +250,20 @@ pub(super) fn reconcile_pass(
         #[cfg(target_os = "macos")]
         {
             if entry.needs_bypass && session.permission_mode.as_deref() != Some("bypassPermissions") {
-                if super::native_mode::ensure_in_place(paths, &session, opened_here).is_err() {
+                if super::native_mode::ensure_in_place(paths, page_bridge, &session, opened_here).is_err() {
                     all_ok = false;
                 }
             }
             if let (Some(gid), Some(gname)) = (entry.group_id.as_deref(), entry.group_name.as_deref()) {
                 if !gname.is_empty() && !super::native_mode::assigned_to(paths, &session.id, gid) {
-                    if super::native_mode::assign_section(paths, &session, gid, &entry.title, opened_here).is_err() {
+                    if super::native_mode::assign_section(paths, page_bridge, &session, gid, &entry.title, opened_here).is_err() {
                         all_ok = false;
                     }
                 }
             }
-            ui_guard.restore();
+            if let Some(mut guard) = ui_guard {
+                guard.restore();
+            }
         }
         if all_ok {
             if remove(paths, &entry.session) {
@@ -265,6 +290,7 @@ pub(super) fn spawn_reconciler(
     adopter: super::Adopter,
     ui_ready: super::UiReady,
     wake: Arc<WakeSignal>,
+    page_bridge: PageBridge,
 ) {
     std::thread::spawn(move || {
         let mut recover = true;
@@ -274,7 +300,15 @@ pub(super) fn spawn_reconciler(
                     recover = recovery::recover_registry(&paths).is_err();
                 }
             }
-            let more = reconcile_pass(&paths, &turns, &events, &create_lock, &adopter, &|| !wake.stopped() && ui_ready());
+            let more = reconcile_pass(
+                &paths,
+                &turns,
+                &events,
+                &create_lock,
+                &adopter,
+                &|| !wake.stopped() && ui_ready(),
+                &page_bridge,
+            );
             wake.finish_pass(more || recover);
             wake.wait_next(Duration::from_secs(3));
         }

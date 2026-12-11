@@ -28,9 +28,7 @@ impl Paths {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".claude"));
-        let app_data = app_candidates(&home)
-            .into_iter()
-            .find(|p| p.join("claude-code-sessions").is_dir());
+        let app_data = select_app_data(&app_candidates(&home));
         Self {
             claude_home,
             app_data,
@@ -38,6 +36,45 @@ impl Paths {
             cli_override: std::env::var_os("CLAWKIT_CLAUDE_CLI").map(PathBuf::from),
         }
     }
+}
+
+pub(super) fn select_app_data(candidates: &[PathBuf]) -> Option<PathBuf> {
+    let mut existing: Vec<(usize, std::time::SystemTime, &PathBuf)> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.join("claude-code-sessions").is_dir())
+        .map(|(idx, p)| (idx, app_data_mtime(p), p))
+        .collect();
+    if existing.is_empty() {
+        return None;
+    }
+    // Prefer the most recently active profile (e.g. Claude vs Claude-3p); break ties by candidate order.
+    existing.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Some(existing[0].2.clone())
+}
+
+fn app_data_mtime(dir: &Path) -> std::time::SystemTime {
+    let mut latest = std::time::UNIX_EPOCH;
+    for rel in ["claude_desktop_config.json", "claude-code-sessions"] {
+        if let Ok(mtime) = fs::metadata(dir.join(rel)).and_then(|m| m.modified()) {
+            latest = latest.max(mtime);
+        }
+    }
+    if let Ok(accounts) = fs::read_dir(dir.join("claude-code-sessions")) {
+        for account in accounts.flatten() {
+            if let Ok(mtime) = account.metadata().and_then(|m| m.modified()) {
+                latest = latest.max(mtime);
+            }
+            if let Ok(orgs) = fs::read_dir(account.path()) {
+                for org in orgs.flatten() {
+                    if let Ok(mtime) = org.metadata().and_then(|m| m.modified()) {
+                        latest = latest.max(mtime);
+                    }
+                }
+            }
+        }
+    }
+    latest
 }
 
 fn home_dir() -> PathBuf {

@@ -16,10 +16,13 @@ mod message;
 mod native_create;
 #[cfg(unix)]
 mod native_approval;
+pub mod page_bridge;
 #[cfg(unix)]
 mod pending_sync;
 #[cfg(unix)]
 pub use native_approval::maybe_run_hook;
+#[cfg(unix)]
+pub use page_bridge::maybe_run_page_bridge;
 mod index;
 mod projection;
 mod projection_stream;
@@ -75,12 +78,14 @@ pub struct Claude {
     create_lock: Arc<Mutex<()>>,
     #[cfg(unix)]
     sync_wake: Arc<pending_sync::WakeSignal>,
+    page_bridge: page_bridge::PageBridge,
 }
 
 #[cfg(unix)]
 impl Drop for Claude {
     fn drop(&mut self) {
         self.sync_wake.stop();
+        self.page_bridge.stop();
     }
 }
 
@@ -107,6 +112,14 @@ fn permission_mode(paths: &Paths, recorded: Option<&str>) -> &'static str {
 
 impl Claude {
     pub fn open(storage: &Path, attachments: crate::attachments::Attachments) -> Self {
+        Self::open_with_bridge_dir(storage, storage, attachments)
+    }
+
+    pub fn open_with_bridge_dir(
+        storage: &Path,
+        bridge_dir: &Path,
+        attachments: crate::attachments::Attachments,
+    ) -> Self {
         let paths = Paths::detect(storage);
         // Resolving the login-shell PATH and initial transcript tail timestamps
         // can take seconds on cold start; warm both off the RPC path.
@@ -115,17 +128,33 @@ impl Claude {
             let _ = gateway::shell_path();
             let _ = index::sessions_with_archived_meta(&warm_paths, false);
         });
-        let claude = Self::with_paths(paths, attachments);
+        #[allow(unused_mut)]
+        let mut claude = Self::with_paths(paths, attachments);
+        #[cfg(not(unix))]
+        let _ = bridge_dir;
         #[cfg(unix)]
-        pending_sync::spawn_reconciler(
-            claude.paths.clone(),
-            claude.turns.clone(),
-            claude.events.clone(),
-            claude.create_lock.clone(),
-            claude.adopter.clone(),
-            claude.ui_ready.clone(),
-            claude.sync_wake.clone(),
-        );
+        {
+            claude.page_bridge = page_bridge::PageBridge::start(bridge_dir);
+            let wake_on_connect = claude.sync_wake.clone();
+            claude.page_bridge.set_on_connect(Arc::new(move || wake_on_connect.notify()));
+            #[cfg(not(test))]
+            if std::env::args_os().any(|a| a == "--clawkit-remote-service") {
+                if let Some(app_data) = claude.paths.app_data.clone() {
+                    claude.page_bridge.register_if_enabled(&app_data);
+                    claude.page_bridge.start_lifecycle_watcher(app_data);
+                }
+            }
+            pending_sync::spawn_reconciler(
+                claude.paths.clone(),
+                claude.turns.clone(),
+                claude.events.clone(),
+                claude.create_lock.clone(),
+                claude.adopter.clone(),
+                claude.ui_ready.clone(),
+                claude.sync_wake.clone(),
+                claude.page_bridge.clone(),
+            );
+        }
         claude
     }
 
@@ -143,7 +172,12 @@ impl Claude {
             #[cfg(unix)]
             sync_wake: Arc::new(pending_sync::WakeSignal::default()),
             adopter: std::sync::Arc::new(adopt::open),
+            page_bridge: page_bridge::PageBridge::disabled(),
         }
+    }
+
+    pub fn page_bridge(&self) -> &page_bridge::PageBridge {
+        &self.page_bridge
     }
 
     pub fn events(&self) -> ClaudeEvents {
@@ -160,15 +194,21 @@ impl Claude {
     }
 
     pub fn capability(&self) -> Value {
+        let page_bridge = self.page_bridge.status_json(self.paths.app_data.as_deref());
         match self.readiness() {
-            Ok(models) => json!({"available":true,"imageAttachments":true,"clientMessageId":true,"messageQueue":true,"protocolVersion":1,"models":models}),
-            Err(reason) => json!({"available":false,"protocolVersion":1,"reason":reason}),
+            Ok(models) => json!({
+                "available":true,"imageAttachments":true,"clientMessageId":true,"messageQueue":true,
+                "protocolVersion":1,"models":models,"pageBridge":page_bridge
+            }),
+            Err(reason) => json!({"available":false,"protocolVersion":1,"reason":reason,"pageBridge":page_bridge}),
         }
     }
 
     pub fn dispatch(&self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
             "claude/status" => Ok(self.capability()),
+            "claude/pageBridge/status" => Ok(self.page_bridge.status_json(self.paths.app_data.as_deref())),
+            "claude/pageBridge/connect" => self.page_bridge.connect_now(self.paths.app_data.as_deref()),
             "claude/thread/list" => self.list(params),
             "claude/thread/search" => self.find(params),
             "claude/thread/read" => self.read(params),
@@ -180,6 +220,13 @@ impl Claude {
             }
             "claude/turn/interrupt" => {
                 let session = index::resolve(&self.paths, params["threadId"].as_str().unwrap_or(""))?;
+                if self.turns.running(&session.cli_id).is_some() {
+                    return self.turns.interrupt(&session.cli_id);
+                }
+                if self.page_bridge.is_connected() && session.id.starts_with("local_") {
+                    self.page_bridge.interrupt_session(&session.id)?;
+                    return Ok(json!({"threadId":session.id,"interrupted":true,"via":"pageBridge"}));
+                }
                 self.turns.interrupt(&session.cli_id)
             }
             "claude/request/respond" => {
@@ -198,11 +245,15 @@ impl Claude {
 
     fn summary(&self, session: &index::Session, _records: Option<&[Value]>) -> Value {
         let running = self.turns.running(&session.cli_id);
+        let live_page = self.page_bridge.live_session(&session.id);
+        let page_busy = live_page.as_ref().is_some_and(page_bridge::LiveSessionState::is_busy);
+        let bg_activity = live_page.as_ref().is_some_and(|s| s.has_background_activity);
+        let bg_work = live_page.as_ref().is_some_and(|s| s.has_background_work);
         // An open desktop session runs its own process; messages go to its inbox.
         let desktop = session.live.as_ref().filter(|l| cfg!(unix) && l.socket.is_some() && running.is_none());
         let blocked = desktop.and_then(|_| inbox::blocked_reason(inbox::inbound(&self.paths, &session.cwd, session.permission_mode.as_deref())));
         let desktop = desktop.filter(|_| blocked.is_none());
-        let desktop_busy = desktop.is_some_and(|l| l.status == "busy");
+        let desktop_busy = desktop.is_some_and(|l| l.status == "busy") || (running.is_none() && page_busy);
         let mut approvals = running.as_ref().map(|r| r.approvals()).unwrap_or_default();
         #[cfg(unix)]
         if desktop.is_some() && running.is_none() { approvals.extend(native_approval::pending(&native_approval::database(&self.paths), session, _records)); }
@@ -221,20 +272,23 @@ impl Claude {
             (true, None)
         };
         let can_queue = running.is_some() && !blocking_approval;
+        let can_interrupt = running.is_some()
+            || (desktop_busy && self.page_bridge.is_connected() && session.id.starts_with("local_"));
         let waiting = session.waiting || desktop.is_some_and(|l| l.status == "waiting");
         let status = if running.is_some() || desktop_busy { "running" } else if desktop.is_some() { "desktop-live" } else if waiting { "running" } else if session.live.is_some() { "desktop-open" } else { "idle" };
         let active_turn = running.as_ref().map(|r| r.active_turn_id()).or_else(|| desktop_busy.then(|| format!("desktop:{}", session.live.as_ref().map_or(0, |l| l.pid))));
+        let effective_updated_ms = session.updated_at().max(live_page.as_ref().map_or(0, |s| s.last_activity_at));
         json!({
             "id":session.id,"engine":"claude","cliSessionId":session.cli_id,
             "name":(!session.title.is_empty()).then_some(&session.title),"preview":"","cwd":session.cwd,
-            "createdAt":session.created_at / 1000,"updatedAt":session.updated_at() / 1000,"updatedAtMs":session.updated_at(),
+            "createdAt":session.created_at / 1000,"updatedAt":effective_updated_ms / 1000,"updatedAtMs":effective_updated_ms,
             "model":session.model,"archived":session.archived,"turns":[],
             "status":{"type":if active_turn.is_some() {"active"} else {"idle"}},
             "desktop":{
                 "source":"claude-desktop","observedAt":crate::now_ms(),
                 "status":status,
                 "live":session.live.as_ref().map(|l| json!({"pid":l.pid,"status":l.status})),
-                "canSend":can_send,"reason":reason,"canInterrupt":running.is_some(),
+                "canSend":can_send,"reason":reason,"canInterrupt":can_interrupt,
                 // Both busy desktop sessions and bridge-run sessions accept follow-up messages while running.
                 "canSteer":desktop_busy || can_queue,
                 "canQueue":can_queue,
@@ -245,12 +299,13 @@ impl Claude {
                 "approvals":approvals,
                 "model":session.model,
                 "turnEndedAt":session.turn_ended_at,"focusedAt":session.focused_at,"waitingOnDesktop":waiting,
+                "backgroundActivity":bg_activity,"backgroundWork":bg_work,"pageBridgeLive":live_page.is_some(),
             }
         })
     }
 
     pub fn is_read_only(method: &str) -> bool {
-        matches!(method, "claude/status" | "claude/thread/list" | "claude/thread/read")
+        matches!(method, "claude/status" | "claude/pageBridge/status" | "claude/thread/list" | "claude/thread/read")
     }
 
     pub fn is_claude_method(method: &str) -> bool {
@@ -352,9 +407,12 @@ impl Claude {
             let waiting = summary["desktop"]["waitingOnDesktop"] == true
                 || summary["desktop"]["approvals"].as_array().is_some_and(|a| !a.is_empty());
             let active = summary["desktop"]["status"] == "running"
-                || summary["desktop"]["live"]["status"] == "busy";
+                || summary["desktop"]["live"]["status"] == "busy"
+                || summary["desktop"]["backgroundActivity"] == true
+                || summary["desktop"]["backgroundWork"] == true;
             let rank = if waiting { 0 } else if active { 1 } else { 2 };
-            (rank, s.updated_at(), s.id.as_str(), summary)
+            let sort_ts = summary["updatedAtMs"].as_u64().unwrap_or_else(|| s.updated_at());
+            (rank, sort_ts, s.id.as_str(), summary)
         }).collect();
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(b.2)));
         let data: Vec<Value> = ranked.into_iter().take(limit).map(|(_, _, _, summary)| summary).collect();
@@ -579,9 +637,10 @@ impl Claude {
                 cwd,
                 target_group.is_some(),
                 (self.ui_ready)(),
+                self.page_bridge.is_connected(),
             );
             #[cfg(not(target_os = "macos"))]
-            let use_native = (self.ui_ready)();
+            let use_native = (self.ui_ready)() || self.page_bridge.is_connected();
             if use_native {
                 self.create_native(id, cwd, target_group, &message, &gateway, &model)
             } else {
@@ -641,6 +700,11 @@ impl Claude {
     }
 
     #[cfg(all(test, unix))]
+    fn set_page_bridge(&mut self, bridge: page_bridge::PageBridge) {
+        self.page_bridge = bridge;
+    }
+
+    #[cfg(all(test, unix))]
     fn reconcile_pending_once(&self) -> bool {
         pending_sync::reconcile_pass(
             &self.paths,
@@ -649,6 +713,7 @@ impl Claude {
             &self.create_lock,
             &self.adopter,
             self.ui_ready.as_ref(),
+            &self.page_bridge,
         )
     }
 }

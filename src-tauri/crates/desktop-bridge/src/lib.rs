@@ -166,7 +166,7 @@ impl Bridge {
             queue_pending,
             attachments: attachments.clone(),
             search: search::Search::open(queue_storage)?,
-            claude: std::sync::Arc::new(claude::Claude::open(queue_storage, attachments)),
+            claude: std::sync::Arc::new(claude::Claude::open_with_bridge_dir(queue_storage, storage, attachments)),
             enabled,
         })
     }

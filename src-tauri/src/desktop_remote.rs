@@ -521,3 +521,96 @@ pub async fn launch_original_codex() -> Result<Value, String> {
         Err("请从系统应用菜单打开 Codex；此版本原桌面接续仅验证了 macOS".into())
     }
 }
+
+#[tauri::command]
+pub async fn get_claude_page_bridge_status() -> Result<Value, String> {
+    #[cfg(unix)]
+    {
+        let dir = storage();
+        tauri::async_runtime::spawn_blocking(move || {
+            let paths = clawkit_desktop_bridge::claude::Paths::detect(&dir);
+            clawkit_desktop_bridge::claude::page_bridge::lifecycle::read_daemon_status(
+                &dir,
+                paths.app_data.as_deref(),
+            )
+        })
+        .await
+        .map_err(|_| "读取 Claude 页内桥接状态失败".to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(json!({ "supported": false, "connected": false }))
+    }
+}
+
+#[tauri::command]
+pub async fn set_claude_page_bridge_auto_inject(enabled: bool) -> Result<Value, String> {
+    #[cfg(unix)]
+    {
+        let dir = storage();
+        tauri::async_runtime::spawn_blocking(move || {
+            let paths = clawkit_desktop_bridge::claude::Paths::detect(&dir);
+            let app_data = paths.app_data.as_deref().ok_or("未检测到 Claude Desktop 数据目录")?;
+            clawkit_desktop_bridge::claude::page_bridge::setup::set_auto_inject_enabled(app_data, enabled)?;
+            Ok(clawkit_desktop_bridge::claude::page_bridge::lifecycle::read_daemon_status(
+                &dir,
+                Some(app_data),
+            ))
+        })
+        .await
+        .map_err(|_| "更新页内桥接自动重连设置失败".to_string())?
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = enabled;
+        Err("当前系统暂不支持 Claude 页内桥接".into())
+    }
+}
+
+#[tauri::command]
+pub async fn enable_claude_dev_tools() -> Result<Value, String> {
+    #[cfg(unix)]
+    {
+        let dir = storage();
+        tauri::async_runtime::spawn_blocking(move || {
+            let paths = clawkit_desktop_bridge::claude::Paths::detect(&dir);
+            let app_data = paths.app_data.as_deref().ok_or("未检测到 Claude Desktop 数据目录")?;
+            let changed = clawkit_desktop_bridge::claude::page_bridge::setup::set_dev_tools_enabled(app_data, true)?;
+            let mut st = clawkit_desktop_bridge::claude::page_bridge::lifecycle::read_daemon_status(
+                &dir,
+                Some(app_data),
+            );
+            st["restartRequired"] = json!(changed);
+            Ok(st)
+        })
+        .await
+        .map_err(|_| "开启 Claude 开发者模式失败".to_string())?
+    }
+    #[cfg(not(unix))]
+    {
+        Err("当前系统暂不支持 Claude 页内桥接".into())
+    }
+}
+
+#[tauri::command]
+pub async fn connect_claude_page_bridge() -> Result<Value, String> {
+    #[cfg(unix)]
+    {
+        let dir = storage();
+        let exe = std::env::current_exe().map_err(|_| "无法定位 ClawKit 运行程序")?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let paths = clawkit_desktop_bridge::claude::Paths::detect(&dir);
+            clawkit_desktop_bridge::claude::page_bridge::lifecycle::trigger_connect_for_daemon(
+                &dir,
+                paths.app_data.as_deref(),
+                &exe,
+            )
+        })
+        .await
+        .map_err(|_| "连接 Claude 页内桥接失败".to_string())?
+    }
+    #[cfg(not(unix))]
+    {
+        Err("当前系统暂不支持 Claude 页内桥接".into())
+    }
+}

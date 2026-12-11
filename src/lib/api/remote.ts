@@ -54,6 +54,24 @@ export interface DesktopCapabilities {
   codexHome: string;
 }
 
+export interface ClaudePageBridgeStatus {
+  supported: boolean;
+  serviceAlive?: boolean;
+  connected: boolean;
+  devToolsEnabled?: boolean;
+  mcpRegistered?: boolean;
+  autoInjectEnabled?: boolean;
+  snapshotFresh?: boolean;
+  liveSessionCount?: number;
+  liveRunningCount?: number;
+  liveBackgroundCount?: number;
+  lastHeartbeatMs?: number | null;
+  lastInjectCode?: number | null;
+  lastInjectError?: string | null;
+  appDataDetected?: boolean;
+  restartRequired?: boolean;
+}
+
 export const remoteApi = {
   ownerStatus: () => invoke<DesktopRemoteStatus>("get_desktop_remote_status"),
   ownerCapabilities: () =>
@@ -61,6 +79,16 @@ export const remoteApi = {
   enableOwner: (enabled: boolean) =>
     invoke<DesktopRemoteStatus>("set_desktop_remote_enabled", { enabled }),
   launchOriginal: () => invoke<DesktopCapabilities>("launch_original_codex"),
+  claudePageBridgeStatus: () =>
+    invoke<ClaudePageBridgeStatus>("get_claude_page_bridge_status"),
+  setClaudePageBridgeAutoInject: (enabled: boolean) =>
+    invoke<ClaudePageBridgeStatus>("set_claude_page_bridge_auto_inject", {
+      enabled,
+    }),
+  enableClaudeDevTools: () =>
+    invoke<ClaudePageBridgeStatus>("enable_claude_dev_tools"),
+  connectClaudePageBridge: () =>
+    invoke<ClaudePageBridgeStatus>("connect_claude_page_bridge"),
   configurationStatus: () =>
     invoke<ClawkitCodexConfigurationStatus>(
       "get_clawkit_codex_configuration_status",

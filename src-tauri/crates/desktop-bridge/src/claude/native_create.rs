@@ -94,7 +94,12 @@ impl Claude {
         }
         #[cfg(target_os = "macos")]
         if !has_state {
-            super::native_mode::preflight_create(&self.paths, cwd, target_group.is_some())?;
+            super::native_mode::preflight_create(
+                &self.paths,
+                cwd,
+                target_group.is_some(),
+                self.page_bridge.is_connected(),
+            )?;
         }
         if !owned {
             native_approval::prepare(&self.paths, cwd, sid)?;
@@ -191,18 +196,22 @@ impl Claude {
                     }
                 }
                 None if may_open => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let mut guard = super::native_mode::UiGuard::capture();
-                        if !guard.can_navigate() { return Err("Claude 窗口已切换，首条消息尚未发送，可用同一请求重试".into()); }
+                    let imported_via_bridge = self.page_bridge.is_connected()
+                        && self.page_bridge.resume_cli_session(sid).is_ok();
+                    if !imported_via_bridge {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let mut guard = super::native_mode::UiGuard::capture();
+                            if !guard.can_navigate() { return Err("Claude 窗口已切换，首条消息尚未发送，可用同一请求重试".into()); }
+                            (self.adopter)(sid)?;
+                            guard.mark_navigated(thread.clone());
+                            ui_guard = Some(guard);
+                        }
+                        #[cfg(not(target_os = "macos"))]
                         (self.adopter)(sid)?;
-                        guard.mark_navigated(thread.clone());
-                        ui_guard = Some(guard);
+                        opened_here = true;
                     }
-                    #[cfg(not(target_os = "macos"))]
-                    (self.adopter)(sid)?;
                     may_open = false;
-                    opened_here = true;
                 }
                 None => {
                     // When Claude Desktop's CliGovernor is at its warm-process cap,
@@ -235,11 +244,11 @@ impl Claude {
             if let Some(reason) = inbox::blocked_reason(inbox::inbound(&self.paths, cwd, Some("bypassPermissions"))) {
                 return Err(reason.into());
             }
-            super::native_mode::ensure_in_place(&self.paths, &session, opened_here)?;
+            super::native_mode::ensure_in_place(&self.paths, &self.page_bridge, &session, opened_here)?;
         }
         #[cfg(target_os = "macos")]
         if let Some((gid, section_name)) = target_group {
-            if super::native_mode::assign_section(&self.paths, &session, gid, &seed_title, opened_here).is_err() {
+            if super::native_mode::assign_section(&self.paths, &self.page_bridge, &session, gid, &seed_title, opened_here).is_err() {
                 // Never abort sending the user's message after the native session is ready;
                 // defer the sidebar section move so the background reconciler finishes it cleanly.
                 super::pending_sync::enqueue(

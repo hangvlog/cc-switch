@@ -228,3 +228,33 @@ Claude Desktop（Electron）每次新启动后默认关闭 Chromium 无障碍树
 Claude Desktop 18.57950.2 的官方 resume 链接会显示并聚焦主窗口。守护进程通过系统进程管理器直接查询前台 PID，通过 AX 读取隐藏状态，避免无 AppKit 事件循环时使用过期的前台应用缓存。桥接器只在 Claude 已经获得焦点、有可操作窗口且会话空闲时发出链接。后台、其他 Space 或无主窗口时，可以继续从手机使用会话。用户回到 Claude 后，桥接器再核对原生索引并完成导入。还原页面与草稿前会核对进程、窗口和导入路径。用户名下的旧登记簿只对仍有转录且缺少原生索引的会话补队；原生记录已存在或已归档时跳过。
 
 SQLite 读取出错会再次检查。未完成任务按退避重试，累计 20 次失败后间隔为 15 分钟，保留会话与导入意图。导入会核对 CLI UUID，也识别桌面另行分配的原生 UUID。手机收到 `desktopImport` 后刷新列表，也可用原 `cli:` 编号读取 `canonicalId`。本地用户改变焦点、会话、归档或写入状态时优先保留该状态。
+
+### 可选页内常驻桥接阶段 1（双层快路径与自动降级，macOS）
+
+在不修改 `Claude.app` / `app.asar` 与应用签名的前提下，新增可选的页内常驻桥接层（`src-tauri/crates/desktop-bridge/src/claude/page_bridge/`），与既有“磁盘 + UDS `<cross-session-message>` + 无界面 CLI + `pending_sync` + AX”链路组成双层架构：页内桥接在线时优先走静默 IPC 快路径，未连接或失败时自动无缝回退到原有链路，锁屏、Claude 未启动或 Windows 端零退化。
+
+- **CSP 安全的双向通信通道**：受 `app://localhost` 的 `connect-src` CSP 限制，页内脚本不直连本地 HTTP/WebSocket，而是通过 Claude Desktop 预加载暴露的 `claudeAppBindings.connectToMcpServer("clawkit-bridge")` 拉起零工具 stdio MCP 子命令（`--clawkit-claude-page-bridge <socket_path> <token_path>`），利用原生 Electron `MessagePort` 双向透传 JSON-RPC 2.0 帧；`inpage_runtime.js` 在捕获阶段注册 `message` 监听并对 `serverName === "clawkit-bridge"` 调用 `stopImmediatePropagation()` 独占端口，避免与 Claude 前端自带 MCP 客户端竞争。
+- **鉴权与配置边界**：守护进程在存储目录创建 `0600` 权限的 `claude-page-bridge.sock` 与 256-bit 随机令牌 `claude-page-bridge.token`；仅当作为 `--clawkit-remote-service` 运行且目标 profile 已启用 `developer_settings.json`（`allowDevTools: true`）时，才原子写入 `claude_desktop_config.json` 的 `mcpServers["clawkit-bridge"]`（`tools/list` 恒为空，不向对话暴露任何工具）。`Paths::detect` 同步升级为按活跃修改时间在 `Claude-3p` 与 `Claude` 间自动选择最新 profile。
+- **快路径接入范围（阶段 1）**：
+  - **后台导入**：`native_create` 与 `pending_sync` 优先调用 `LocalSessions.resumeCliSession(cliSessionId)` 并核验原生索引落盘，无需拉起 `claude://resume` 抢前台。
+  - **切 Bypass 权限**：`native_mode::ensure_in_place` 优先调用 `LocalSessions.setPermissionMode(sessionId, "bypassPermissions")` 并核验会话 JSON 持久化。
+  - **侧边栏分组归属**：`native_mode::assign_section` 优先调用 `AppPreferences.patchCodePreferences`（更新 `dframe-group-scopes`）与 `LocalSessions.setCustomGroups` 并核验 `claude_desktop_config.json` 持久化。
+  - **后台自动收敛与状态上报**：页内桥接在线时，`pending_sync` 与 `can_native_create` 不再强依赖 `ui_ready()` / `AXIsProcessTrusted()` / `UiGuard`，可在后台直接完成导入、权限恢复与分组迁移；`claude/status` 新增 `pageBridge.connected` 观测字段。
+
+### 页内实时状态推送、桌面会话中断与受控生命周期管理（阶段 2）
+
+在阶段 1 底座之上补齐实时状态闭环、桌面中断能力与防劫持/受控注入生命周期：
+
+- **防内部 MCP 误劫持（`mcp_shim.rs`）**：实测 Claude Desktop 的 `local-agent-mode` 也会拉起 `claude_desktop_config.json` 中的 MCP 进程并发送 `clientInfo.name = "local-agent-mode-*"`。`mcp_shim` 改为仅在收到 `clientInfo.name === "clawkit-page-bridge"` 的 `initialize` 后才连接守护进程 Unix 套接字，其余调用方仍按标准零工具 MCP 响应（`tools: []`），彻底杜绝外部进程劫持桥接通道；同时缓存最近一次 `clawkit/sessionSnapshot`，守护进程重启重连时毫秒级回放。
+- **事件驱动实时状态合并与后台任务置顶（`live_state.rs` + `claude/mod.rs`）**：`inpage_runtime.js` 连接后订阅 `LocalSessions.onOnEvent`（过滤高频流式 delta，600ms 防抖）并配 8 秒心跳，持续推送精简快照（`isRunning`、`turnRunning`、`hasBackgroundActivity`、`hasBackgroundWork`、`permissionMode`、`lastActivityAt`）。守护进程设置 30 秒 TTL 且断连即清空；`claude/thread/list` 自动合并该实时层，将运行中与含子代理/后台任务的会话置顶，并暴露 `desktop.backgroundActivity`、`desktop.backgroundWork`、`desktop.pageBridgeLive`；桥接建连瞬间通过 `on_connect` 立即唤醒 `pending_sync`。
+- **桌面活跃会话原生中断**：`claude/turn/interrupt` 对由 Claude Desktop 托管运行的 `local_*` 会话新增页内快路径（调用 `LocalSessions.interrupt(sessionId)`），对应会话的 `desktop.canInterrupt` 同步变为 `true`。
+- **受控注入生命周期与诊断接口（`lifecycle.rs` + `injector.m`）**：通过 `LogReloadDetector` 增量监听 `~/Library/Logs/<Claude|Claude-3p>/main.log` 中的 `Loaded app://localhost` / `Loaded https://claude.ai`（支持日志轮转）；后台自动注入默认关闭，仅在显式配置 `CLAWKIT_CLAUDE_PAGE_BRIDGE_AUTOINJECT=1` 或 `<app_data>/clawkit-page-bridge.json`（`{"autoInject": true}`）且满足 `allowDevTools: true` 与 60 秒重试冷却时触发。Objective-C 注入器保留锁屏秒退、剪贴板全量备份还原、`1×1` 离屏 DevTools 与 `AXTextArea` 聚焦校验。新增只读观测接口 `claude/pageBridge/status`（及 `probe --claude-page-bridge-status`）与按需连接接口 `claude/pageBridge/connect`。
+
+### 桌面端页内桥接设置面板、设备级状态共享与一键连接（阶段 3，3.20.32）
+
+将页内桥接配置与连接控制接入 ClawKit Desktop「手机远程控制」设置页，降低开启与排障门槛：
+
+- **设备级桥接目录与 GUI/守护进程状态共享**：`Bridge::open_with_queue_storage` 将账号隔离的队列目录（`~/.clawkit/desktop-remote/accounts/<scope>`）与设备级桥接目录（`~/.clawkit/desktop-remote`）分离，`claude-page-bridge.sock`、`claude-page-bridge.token` 与 `claude-page-bridge-status.json`（`0600`，含运行中守护进程 PID、连接态、实时会话/运行/后台任务计数与最近注入提示）统一落在设备目录。桌面 GUI 通过只读文件与 PID 存活检查展示实时状态，不另起监听端口。
+- **桌面设置卡片与 Tauri 命令**：在 `RemoteControlPage.tsx` 挂载 `<ClaudePageBridgeCard />`（Windows 端自动隐藏），新增 4 个 Tauri 命令：`get_claude_page_bridge_status`、`enable_claude_dev_tools`（原子写入 `developer_settings.json` 并提示重启一次 Claude Desktop）、`connect_claude_page_bridge`（按需登记 MCP 并触发离屏 DevTools 连接，直接连入常驻 `--clawkit-remote-service`）与 `set_claude_page_bridge_auto_inject`（显式开关 Claude 重载后自动重连，默认关闭）。
+
+

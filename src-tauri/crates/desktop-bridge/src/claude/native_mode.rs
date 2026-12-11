@@ -1,7 +1,7 @@
 //! Claude Desktop downgrades imported CLI sessions. Restore the local user's
 //! selection on the single native writer before delivering the phone message,
 //! and restore the user's active desktop window/session once UI control ends.
-use super::{adopt, inbox, index, permission_mode, sidebar, Paths};
+use super::{adopt, inbox, index, page_bridge::PageBridge, permission_mode, sidebar, Paths};
 use serde_json::Value;
 use std::{
     ffi::{c_void, CString},
@@ -118,13 +118,25 @@ pub(super) fn ui_ready() -> bool {
     { unsafe { clawkit_claude_ui_ready() == 1 } }
 }
 
-pub(super) fn can_native_create(paths: &Paths, cwd: &str, needs_group: bool, ui_is_ready: bool) -> bool {
-    ui_is_ready && preflight_create(paths, cwd, needs_group).is_ok()
+pub(super) fn can_native_create(
+    paths: &Paths,
+    cwd: &str,
+    needs_group: bool,
+    ui_is_ready: bool,
+    page_bridge_connected: bool,
+) -> bool {
+    (page_bridge_connected || ui_is_ready)
+        && preflight_create(paths, cwd, needs_group, page_bridge_connected).is_ok()
 }
 
 /// Fail fast before seeding/importing a new session so a missing macOS
 /// Accessibility grant or Claude opt-in never leaves an orphan `/rename`-only session.
-pub(super) fn preflight_create(paths: &Paths, cwd: &str, needs_group: bool) -> Result<(), String> {
+pub(super) fn preflight_create(
+    paths: &Paths,
+    cwd: &str,
+    needs_group: bool,
+    page_bridge_connected: bool,
+) -> Result<(), String> {
     let needs_bypass = permission_mode(paths, None) == "bypassPermissions";
     if needs_bypass {
         if let Some(reason) = inbox::blocked_reason(inbox::inbound(paths, cwd, Some("bypassPermissions"))) {
@@ -136,7 +148,7 @@ pub(super) fn preflight_create(paths: &Paths, cwd: &str, needs_group: bool) -> R
             return Err("当前 Claude 桌面账户未开启 Bypass permissions。请在 Claude 的 Code 设置中启用后重试".into());
         }
     }
-    if (needs_bypass || needs_group) && !ax_trusted() {
+    if (needs_bypass || needs_group) && !page_bridge_connected && !ax_trusted() {
         return Err("请在 Mac 系统设置的「隐私与安全性 → 辅助功能」允许 ClawKit Desktop，或在 Claude 中为此会话选择 Bypass permissions".into());
     }
     Ok(())
@@ -152,6 +164,7 @@ pub(super) fn assigned_to(paths: &Paths, session_id: &str, group_id: &str) -> bo
 
 pub(super) fn assign_section(
     paths: &Paths,
+    page_bridge: &PageBridge,
     session: &index::Session,
     group_id: &str,
     fallback_title: &str,
@@ -159,6 +172,18 @@ pub(super) fn assign_section(
 ) -> Result<(), String> {
     if assigned_to(paths, &session.id, group_id) {
         return Ok(());
+    }
+    if page_bridge.is_connected() {
+        if let Ok(res) = page_bridge.assign_group(&session.id, group_id) {
+            if res["ok"] != false {
+                for _ in 0..20 {
+                    if assigned_to(paths, &session.id, group_id) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
     }
     #[cfg(test)]
     {
@@ -205,11 +230,21 @@ pub(super) fn assign_section(
     }
 }
 
-pub(super) fn ensure_in_place(paths: &Paths, session: &index::Session, already_opened: bool) -> Result<(), String> {
-    ensure_with_open(paths, session, already_opened)
+pub(super) fn ensure_in_place(
+    paths: &Paths,
+    page_bridge: &PageBridge,
+    session: &index::Session,
+    already_opened: bool,
+) -> Result<(), String> {
+    ensure_with_open(paths, page_bridge, session, already_opened)
 }
 
-fn ensure_with_open(paths: &Paths, session: &index::Session, already_opened: bool) -> Result<(), String> {
+fn ensure_with_open(
+    paths: &Paths,
+    page_bridge: &PageBridge,
+    session: &index::Session,
+    already_opened: bool,
+) -> Result<(), String> {
     if session.permission_mode.as_deref() == Some("bypassPermissions") ||
         permission_mode(paths, session.permission_mode.as_deref()) != "bypassPermissions" {
         return Ok(());
@@ -221,6 +256,18 @@ fn ensure_with_open(paths: &Paths, session: &index::Session, already_opened: boo
     if persisted(paths, session)? { return Ok(()); }
     if !opted_in(paths, &session.id) {
         return Err("当前 Claude 桌面账户未开启 Bypass permissions。请在 Claude 的 Code 设置中启用后重试".into());
+    }
+    if page_bridge.is_connected() {
+        if let Ok(res) = page_bridge.set_permission_mode(&session.id, "bypassPermissions") {
+            if res["ok"] != false {
+                for _ in 0..16 {
+                    if persisted(paths, session)? {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
     }
     let mut ui_guard = if already_opened { None } else { Some(UiGuard::capture()) };
     if !already_opened {
