@@ -40,6 +40,7 @@ fn non_bridge_mcp_client_cannot_hijack_page_bridge_socket() {
     reader.read_line(&mut line).unwrap();
     let init: Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(init["result"]["serverInfo"]["name"], BRIDGE_SERVER_NAME);
+    assert_eq!(init["result"]["capabilities"], json!({}));
 
     line.clear();
     writeln!(host_to_shim, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
@@ -273,5 +274,101 @@ fn lifecycle_reload_detector_and_policy_gates() {
     assert_eq!(st["connected"], false);
     assert_eq!(st["devToolsEnabled"], true);
     assert_eq!(st["autoInjectEnabled"], true);
+    bridge.stop();
+}
+
+#[test]
+fn coexistence_notification_protocol_handles_rpc_and_errors_without_jsonrpc_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = PageBridge::start(dir.path());
+    let sock = bridge.socket_path().unwrap().to_path_buf();
+    let tok = bridge.token_path().unwrap().to_path_buf();
+
+    let (mut host_to_shim, shim_stdin) = UnixStream::pair().unwrap();
+    let (shim_stdout, host_from_shim) = UnixStream::pair().unwrap();
+    let handle = std::thread::spawn(move || {
+        mcp_shim::run_shim_io(sock, tok, BufReader::new(shim_stdin), shim_stdout)
+    });
+
+    let mut reader = BufReader::new(host_from_shim);
+    let read_json = |r: &mut BufReader<UnixStream>| -> Value {
+        let mut s = String::new();
+        r.read_line(&mut s).unwrap();
+        serde_json::from_str(s.trim()).unwrap()
+    };
+
+    // 1. Claude's built-in renderer MCP client initializes first (id=0) and gets empty capabilities.
+    writeln!(host_to_shim, "{}", json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "claude-ai", "version": "0.1.0" } }
+    })).unwrap();
+    let init_res = read_json(&mut reader);
+    assert_eq!(init_res["id"], 0);
+    assert_eq!(init_res["result"]["capabilities"], json!({}));
+    writeln!(host_to_shim, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(!bridge.is_connected());
+
+    // 2. Unknown clawkit/hello clientName is ignored; genuine bridge hello connects and emits clawkit/ready.
+    writeln!(host_to_shim, "{}", json!({
+        "jsonrpc": "2.0", "method": mcp_shim::BRIDGE_HELLO_METHOD,
+        "params": { "clientName": "untrusted", "version": 3 }
+    })).unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(!bridge.is_connected());
+
+    writeln!(host_to_shim, "{}", json!({
+        "jsonrpc": "2.0", "method": mcp_shim::BRIDGE_HELLO_METHOD,
+        "params": { "clientName": mcp_shim::BRIDGE_CLIENT_NAME, "version": 3 }
+    })).unwrap();
+    let ready = read_json(&mut reader);
+    assert!(ready.get("id").is_none());
+    assert_eq!(ready["method"], mcp_shim::BRIDGE_READY_METHOD);
+    assert!(wait_until(|| bridge.is_connected(), Duration::from_secs(2)));
+
+    // Re-sending clawkit/hello (kept-server handover) replies clawkit/ready idempotently.
+    writeln!(host_to_shim, "{}", json!({
+        "jsonrpc": "2.0", "method": mcp_shim::BRIDGE_HELLO_METHOD,
+        "params": { "clientName": mcp_shim::BRIDGE_CLIENT_NAME, "version": 3 }
+    })).unwrap();
+    let ready2 = read_json(&mut reader);
+    assert!(ready2.get("id").is_none());
+    assert_eq!(ready2["method"], mcp_shim::BRIDGE_READY_METHOD);
+
+    // 3. Daemon RPC travels to the page as a pure notification (no top-level JSON-RPC `id`)
+    //    and succeeds via `clawkit/rpcResult` notification.
+    let b1 = bridge.clone();
+    let ok_call = std::thread::spawn(move || b1.assign_group("local_coex", "cg-9"));
+    let pushed = read_json(&mut reader);
+    assert!(pushed.get("id").is_none(), "notification RPC must not carry top-level JSON-RPC id");
+    assert_eq!(pushed["method"], mcp_shim::BRIDGE_RPC_METHOD);
+    assert_eq!(pushed["params"]["op"], "assignGroup");
+    let rpc_id = pushed["params"]["rpcId"].as_str().unwrap().to_string();
+    assert!(rpc_id.starts_with("ck-"));
+
+    writeln!(host_to_shim, "{}", json!({
+        "jsonrpc": "2.0",
+        "method": mcp_shim::BRIDGE_RPC_RESULT_METHOD,
+        "params": { "rpcId": rpc_id, "result": { "ok": true, "groupId": "cg-9" } }
+    })).unwrap();
+    let ok_res = ok_call.join().unwrap().unwrap();
+    assert_eq!(ok_res["ok"], true);
+    assert_eq!(ok_res["groupId"], "cg-9");
+
+    // 4. Error responses also round-trip cleanly via `clawkit/rpcResult`.
+    let b2 = bridge.clone();
+    let err_call = std::thread::spawn(move || b2.set_permission_mode("local_coex", "bypassPermissions"));
+    let pushed_err = read_json(&mut reader);
+    assert!(pushed_err.get("id").is_none());
+    let err_rpc_id = pushed_err["params"]["rpcId"].as_str().unwrap().to_string();
+    writeln!(host_to_shim, "{}", json!({
+        "jsonrpc": "2.0",
+        "method": mcp_shim::BRIDGE_RPC_RESULT_METHOD,
+        "params": { "rpcId": err_rpc_id, "error": { "code": -32000, "message": "mode rejected" } }
+    })).unwrap();
+    assert_eq!(err_call.join().unwrap().unwrap_err(), "mode rejected");
+
+    drop(host_to_shim);
+    assert_eq!(handle.join().unwrap(), 0);
     bridge.stop();
 }

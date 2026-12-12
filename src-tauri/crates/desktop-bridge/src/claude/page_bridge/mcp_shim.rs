@@ -21,6 +21,11 @@ use std::{
 
 pub const BRIDGE_FLAG: &str = "--clawkit-claude-page-bridge";
 pub const BRIDGE_CLIENT_NAME: &str = "clawkit-page-bridge";
+pub const BRIDGE_HELLO_METHOD: &str = "clawkit/hello";
+pub const BRIDGE_READY_METHOD: &str = "clawkit/ready";
+pub const BRIDGE_RPC_METHOD: &str = "clawkit/rpc";
+pub const BRIDGE_RPC_RESULT_METHOD: &str = "clawkit/rpcResult";
+const BRIDGE_PROTOCOL_VERSION: u32 = 3;
 
 pub fn maybe_run_page_bridge() {
     let mut args = std::env::args_os().skip(1);
@@ -63,6 +68,25 @@ pub(super) fn run_shim_io<R: BufRead, W: Write + Send + 'static>(
     let last_snapshot: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let shutdown = Arc::new(AtomicBool::new(false));
     let socket_started = AtomicBool::new(false);
+    let notify_rpc = Arc::new(AtomicBool::new(false));
+
+    let ensure_socket_loop = || {
+        if socket_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let bg_out = Arc::clone(&stdout);
+        let bg_writer = Arc::clone(&sock_writer);
+        let bg_snap = Arc::clone(&last_snapshot);
+        let bg_shutdown = Arc::clone(&shutdown);
+        let bg_notify = Arc::clone(&notify_rpc);
+        let sp = socket_path.clone();
+        let tp = token_path.clone();
+        let _ = std::thread::Builder::new()
+            .name("clawkit-page-bridge-sock".into())
+            .spawn(move || {
+                socket_loop(sp, tp, bg_out, bg_writer, bg_snap, bg_shutdown, bg_notify);
+            });
+    };
 
     for line in reader.lines() {
         let Ok(raw) = line else { break };
@@ -74,7 +98,7 @@ pub(super) fn run_shim_io<R: BufRead, W: Write + Send + 'static>(
             continue;
         };
 
-        // Forward responses to daemon-initiated `ck-*` requests back over Unix socket.
+        // Legacy compatibility: forward direct JSON-RPC responses for `ck-*` requests.
         if msg.get("method").is_none() {
             if msg["id"].as_str().is_some_and(|id| id.starts_with("ck-")) {
                 send_to_daemon(&sock_writer, &msg);
@@ -88,27 +112,19 @@ pub(super) fn run_shim_io<R: BufRead, W: Write + Send + 'static>(
         match method {
             "initialize" => {
                 // Only connect to the daemon Unix socket when initialized by our own
-                // in-page runtime; Claude's internal MCP clients (e.g. local-agent-mode)
-                // also spawn configured MCP servers and must never hijack the bridge.
-                if msg["params"]["clientInfo"]["name"].as_str() == Some(BRIDGE_CLIENT_NAME)
-                    && !socket_started.swap(true, Ordering::AcqRel)
-                {
-                    let bg_out = Arc::clone(&stdout);
-                    let bg_writer = Arc::clone(&sock_writer);
-                    let bg_snap = Arc::clone(&last_snapshot);
-                    let bg_shutdown = Arc::clone(&shutdown);
-                    let sp = socket_path.clone();
-                    let tp = token_path.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("clawkit-page-bridge-sock".into())
-                        .spawn(move || {
-                            socket_loop(sp, tp, bg_out, bg_writer, bg_snap, bg_shutdown);
-                        });
+                // in-page runtime (legacy v2 path); Claude's built-in MCP clients
+                // (`claude-ai`, `local-agent-mode-*`) also initialize this process and
+                // must never hijack the daemon bridge.
+                if msg["params"]["clientInfo"]["name"].as_str() == Some(BRIDGE_CLIENT_NAME) {
+                    ensure_socket_loop();
                 }
                 if let Some(id) = req_id {
                     let proto = msg["params"]["protocolVersion"]
                         .as_str()
                         .unwrap_or("2024-11-05");
+                    // Omit `tools` from server capabilities so Claude's renderer skips
+                    // unnecessary tool discovery and LocalMcpServerManager does not flag
+                    // this 0-tool bridge as a broken `no_tools` connector.
                     let _ = write_out(
                         &stdout,
                         &json!({
@@ -116,7 +132,7 @@ pub(super) fn run_shim_io<R: BufRead, W: Write + Send + 'static>(
                             "id": id,
                             "result": {
                                 "protocolVersion": proto,
-                                "capabilities": { "tools": {} },
+                                "capabilities": {},
                                 "serverInfo": {
                                     "name": super::BRIDGE_SERVER_NAME,
                                     "version": "1.0.0"
@@ -147,6 +163,25 @@ pub(super) fn run_shim_io<R: BufRead, W: Write + Send + 'static>(
                 }
             }
             "notifications/initialized" => {}
+            BRIDGE_HELLO_METHOD => {
+                if msg["params"]["clientName"].as_str() == Some(BRIDGE_CLIENT_NAME) {
+                    notify_rpc.store(true, Ordering::Release);
+                    ensure_socket_loop();
+                    let _ = write_out(
+                        &stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": BRIDGE_READY_METHOD,
+                            "params": { "version": BRIDGE_PROTOCOL_VERSION }
+                        }),
+                    );
+                }
+            }
+            BRIDGE_RPC_RESULT_METHOD => {
+                if let Some(daemon_resp) = decode_notify_rpc_result(&msg) {
+                    send_to_daemon(&sock_writer, &daemon_resp);
+                }
+            }
             m if m.starts_with("clawkit/") => {
                 if m == "clawkit/sessionSnapshot" {
                     if let Ok(mut snap) = last_snapshot.lock() {
@@ -177,6 +212,37 @@ pub(super) fn run_shim_io<R: BufRead, W: Write + Send + 'static>(
     0
 }
 
+fn decode_notify_rpc_result(msg: &Value) -> Option<Value> {
+    let params = msg.get("params")?;
+    let rpc_id = params["rpcId"].as_str()?;
+    if !rpc_id.starts_with("ck-") {
+        return None;
+    }
+    if let Some(err) = params.get("error").filter(|v| !v.is_null()) {
+        Some(json!({ "jsonrpc": "2.0", "id": rpc_id, "error": err }))
+    } else {
+        let result = params.get("result").cloned().unwrap_or(Value::Null);
+        Some(json!({ "jsonrpc": "2.0", "id": rpc_id, "result": result }))
+    }
+}
+
+fn encode_daemon_outbound(msg: &Value, use_notify_rpc: bool) -> Value {
+    if use_notify_rpc && msg["method"].as_str() == Some(BRIDGE_RPC_METHOD) {
+        if let Some(rpc_id) = msg["id"].as_str() {
+            return json!({
+                "jsonrpc": "2.0",
+                "method": BRIDGE_RPC_METHOD,
+                "params": {
+                    "rpcId": rpc_id,
+                    "op": msg["params"]["op"],
+                    "params": msg["params"]["params"],
+                }
+            });
+        }
+    }
+    msg.clone()
+}
+
 fn send_to_daemon(writer: &Mutex<Option<UnixStream>>, msg: &Value) {
     let Ok(line) = serde_json::to_string(msg) else { return };
     if let Ok(mut guard) = writer.lock() {
@@ -198,6 +264,7 @@ fn socket_loop<W: Write>(
     sock_writer: Arc<Mutex<Option<UnixStream>>>,
     last_snapshot: Arc<Mutex<Option<Value>>>,
     shutdown: Arc<AtomicBool>,
+    notify_rpc: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::Acquire) {
         let token = match fs::read_to_string(&token_path) {
@@ -238,7 +305,8 @@ fn socket_loop<W: Write>(
                 continue;
             }
             if let Ok(msg) = serde_json::from_str::<Value>(trimmed) {
-                if write_out(&stdout, &msg).is_err() {
+                let outbound = encode_daemon_outbound(&msg, notify_rpc.load(Ordering::Acquire));
+                if write_out(&stdout, &outbound).is_err() {
                     shutdown.store(true, Ordering::Release);
                     break;
                 }
