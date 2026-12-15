@@ -183,3 +183,45 @@ fn defers_when_claude_desktop_is_not_running() {
     assert!(platform.opened.lock().unwrap().is_empty());
     assert_eq!(store::pending_desktop_sync(&paths).len(), 1);
 }
+
+#[test]
+fn live_processes_ignores_parked_spare_cli_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions_dir = dir.path().join("claude-home/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let pid = std::process::id() as i64;
+    let spare_id = "ea4c0304-e98b-4f94-a164-fb4a50990f7b";
+    let active_id = "9a4df8d0-6281-450f-8a0b-1e7bf42f7311";
+    fs::write(
+        sessions_dir.join("1.json"),
+        json!({
+            "pid": pid,
+            "sessionId": spare_id,
+            "status": "idle",
+            "spare": true,
+            "messagingSocketPath": "/tmp/cc-socks/spare.sock"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("2.json"),
+        json!({
+            "pid": pid,
+            "sessionId": active_id,
+            "status": "idle",
+            "messagingSocketPath": "/tmp/cc-socks/active.sock"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let paths = Paths {
+        claude_home: dir.path().join("claude-home"),
+        app_data: None,
+        registry: dir.path().join("r.json"),
+        cli_override: None,
+    };
+    let live = index::live_processes(&paths);
+    assert!(!live.contains_key(spare_id));
+    assert!(live.contains_key(active_id));
+}

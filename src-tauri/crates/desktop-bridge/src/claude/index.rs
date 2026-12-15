@@ -216,7 +216,9 @@ fn pid_alive(pid: i64) -> bool {
 fn live_record(record: &Value) -> Option<(&str, Live)> {
     let pid = record["pid"].as_i64()?;
     let id = record["sessionId"].as_str()?;
-    if !pid_alive(pid) {
+    // Parked `--await-claim`/`--await-initialize` spares expose a UDS socket that
+    // only records `queue-operation: enqueue` without running a turn loop.
+    if record["spare"] == true || !pid_alive(pid) {
         return None;
     }
     Some((
