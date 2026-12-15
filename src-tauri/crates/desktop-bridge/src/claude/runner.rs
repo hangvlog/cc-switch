@@ -107,7 +107,14 @@ impl Running {
 }
 
 fn user_line(cli_id: &str, msg: &QueuedMessage) -> Value {
-    json!({"type":"user","uuid":msg.request_id,"session_id":cli_id,"parent_tool_use_id":null,"message":{"role":"user","content":msg.content}})
+    json!({
+        "type": "user",
+        "uuid": msg.request_id,
+        "session_id": cli_id,
+        "parent_tool_use_id": null,
+        "origin": {"kind": "human"},
+        "message": {"role": "user", "content": msg.content}
+    })
 }
 
 fn spawn_child(launch: &Launch, cli_id: &str, msg: &QueuedMessage) -> Result<(Child, ChildStdin, ChildStdout, Option<ChildStderr>), String> {
@@ -495,5 +502,20 @@ mod tests {
         let updated = answered_input(&input, &json!({"0":{"answers":["B"]}}));
         assert_eq!(updated["answers"]["Which?"], "B");
         assert_eq!(updated["questions"], input["questions"]);
+    }
+
+    #[test]
+    fn user_line_marks_origin_as_human_for_desktop_transcript_parity() {
+        let msg = QueuedMessage {
+            request_id: "req-1".into(),
+            text: "hello".into(),
+            image_ids: vec![],
+            content: json!("hello"),
+            created_at: 1,
+        };
+        let line = user_line("cli-1", &msg);
+        assert_eq!(line["origin"], json!({"kind": "human"}));
+        assert_eq!(line["message"]["role"], "user");
+        assert_eq!(line["message"]["content"], "hello");
     }
 }
