@@ -91,7 +91,14 @@ impl Claude {
         )?;
         let paths = self.paths.clone();
         let cli_id = session.cli_id.clone();
-        let after: runner::AfterExit = Box::new(move || store::touch(&paths, &cli_id));
+        let needs_adopt = !session.id.starts_with("local_");
+        let adopter = self.adopter.clone();
+        let after: runner::AfterExit = Box::new(move || {
+            store::touch(&paths, &cli_id);
+            if needs_adopt {
+                adopter.notify();
+            }
+        });
         self.turns.start(
             &self.events,
             &session.cli_id,
@@ -256,7 +263,11 @@ impl Claude {
         };
         let paths = self.paths.clone();
         let cli_id = id.to_string();
-        let after: runner::AfterExit = Box::new(move || store::touch(&paths, &cli_id));
+        let adopter = self.adopter.clone();
+        let after: runner::AfterExit = Box::new(move || {
+            store::touch(&paths, &cli_id);
+            adopter.notify();
+        });
         let started = self.turns.start(
             &self.events,
             id,

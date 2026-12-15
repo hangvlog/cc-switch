@@ -318,6 +318,10 @@ fn desktop_record_by_name(paths: &Paths, filename: &str) -> Option<std::sync::Ar
     None
 }
 
+pub fn has_desktop_record(paths: &Paths, cli_id: &str) -> bool {
+    is_uuid(cli_id) && desktop_record_by_name(paths, &format!("local_{cli_id}.json")).is_some()
+}
+
 fn session_from_opts(
     paths: &Paths,
     raw: &Value,
@@ -401,15 +405,24 @@ pub fn sessions(paths: &Paths, include_archived: bool) -> Vec<Session> {
 pub fn sessions_with_archived_meta(paths: &Paths, resolve_archived: bool) -> Vec<Session> {
     let live = live_processes(paths);
     let lookup = super::transcript_cache::snapshot(&paths.claude_home.join("projects"));
+    let stored = super::store::list(paths);
+    let stored_groups: HashMap<String, String> = stored
+        .iter()
+        .filter_map(|e| Some((e.cli_session_id.clone(), e.group_id.clone()?)))
+        .collect();
     let mut list: Vec<Session> = desktop_records(paths)
         .iter()
         .filter_map(|r| {
             let resolve_tx = resolve_archived || r["isArchived"] != true;
-            session_from_opts(paths, r, &live, Some(&lookup), resolve_tx)
+            let mut session = session_from_opts(paths, r, &live, Some(&lookup), resolve_tx)?;
+            if session.group_id.is_none() {
+                session.group_id = stored_groups.get(&session.cli_id).cloned();
+            }
+            Some(session)
         })
         .collect();
     let known: HashSet<String> = list.iter().map(|s| s.cli_id.clone()).collect();
-    for entry in super::store::list(paths) {
+    for entry in stored {
         if !entry.accepted || known.contains(&entry.cli_session_id) {
             continue;
         }
@@ -444,11 +457,20 @@ pub fn resolve(paths: &Paths, id: &str) -> Result<Session, String> {
         session.waiting = waiting.iter().any(|name| name.contains(uuid));
         session
     };
+    let attach_stored_group = |mut session: Session| -> Session {
+        if session.group_id.is_none() {
+            session.group_id = super::store::find(paths, &session.cli_id)
+                .ok()
+                .flatten()
+                .and_then(|e| e.group_id);
+        }
+        session
+    };
     if id.starts_with("local_") {
         if let Some(raw) = desktop_record_by_name(paths, &format!("{id}.json")) {
             if raw["sessionId"].as_str() == Some(id) {
                 if let Some(session) = session_from(paths, &raw, &live) {
-                    return Ok(finish(session));
+                    return Ok(finish(attach_stored_group(session)));
                 }
             }
         }
@@ -456,7 +478,7 @@ pub fn resolve(paths: &Paths, id: &str) -> Result<Session, String> {
         if let Some(raw) = desktop_record_by_name(paths, &format!("local_{cli_uuid}.json")) {
             if raw["cliSessionId"].as_str() == Some(cli_uuid) {
                 if let Some(session) = session_from(paths, &raw, &live) {
-                    return Ok(finish(session));
+                    return Ok(finish(attach_stored_group(session)));
                 }
             }
         }

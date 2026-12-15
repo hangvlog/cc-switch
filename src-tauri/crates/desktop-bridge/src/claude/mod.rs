@@ -12,6 +12,7 @@
 //!   CLI process on that exact session does it deliver silently via that process's
 //!   local Unix domain socket inbox to avoid dual-writer transcript forks.
 mod activity;
+mod adopt;
 mod cleanup;
 mod gateway;
 mod inbox;
@@ -77,6 +78,7 @@ pub struct Claude {
     attachments: crate::attachments::Attachments,
     events: ClaudeEvents,
     turns: runner::Turns,
+    adopter: adopt::Adopter,
     search: search::Search,
     create_lock: Arc<Mutex<()>>,
 }
@@ -126,7 +128,17 @@ impl Claude {
             cleanup::cleanup_legacy_artifacts(&warm_paths, &cleanup_dir);
             let _ = index::sessions_with_archived_meta(&warm_paths, false);
         });
-        Self::with_paths(paths, attachments)
+        let turns = runner::Turns::default();
+        let adopter = adopt::Adopter::start(paths.clone(), turns.clone());
+        Self {
+            paths,
+            attachments,
+            events: ClaudeEvents::default(),
+            turns,
+            adopter,
+            search: search::Search::default(),
+            create_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     pub fn with_paths(paths: Paths, attachments: crate::attachments::Attachments) -> Self {
@@ -135,6 +147,7 @@ impl Claude {
             attachments,
             events: ClaudeEvents::default(),
             turns: runner::Turns::default(),
+            adopter: adopt::Adopter::disabled(),
             search: search::Search::default(),
             create_lock: Arc::new(Mutex::new(())),
         }
