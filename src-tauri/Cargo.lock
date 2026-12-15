@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "cc-switch"
-version = "3.20.33"
+version = "3.20.34"
 dependencies = [
  "anyhow",
  "arboard",
@@ -932,7 +932,6 @@ name = "clawkit-desktop-bridge"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "cc",
  "image",
  "libc",
  "rusqlite",

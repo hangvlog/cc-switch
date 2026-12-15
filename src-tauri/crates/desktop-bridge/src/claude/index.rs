@@ -1,17 +1,12 @@
-//! Where the Claude desktop app keeps its Code sessions, and which of them a
-//! CLI process is currently writing. Everything here is read from disk.
-use serde_json::{json, Value};
+//! Read-only discovery of Claude sessions across Claude Desktop metadata,
+//! ClawKit's own headless session store, `~/.claude/projects/*.jsonl` transcripts,
+//! and `~/.claude/sessions/*.json` live processes.
+use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
-
-#[cfg(unix)]
-use std::io;
-
-#[cfg(not(unix))]
-const MAX_REGISTRY: usize = 200;
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -88,7 +83,9 @@ fn app_candidates(home: &Path) -> Vec<PathBuf> {
     let base = if cfg!(target_os = "macos") {
         home.join("Library/Application Support")
     } else if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData/Roaming"))
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData/Roaming"))
     } else {
         home.join(".config")
     };
@@ -98,9 +95,8 @@ fn app_candidates(home: &Path) -> Vec<PathBuf> {
 #[derive(Clone, Debug)]
 pub struct Live {
     pub pid: i64,
-    pub host: Option<String>,
     pub status: String,
-    /// Cross-session inbox of that process; phone messages are delivered here.
+    /// Cross-session inbox socket of a live Claude process (silent UDS IPC, no UI).
     pub socket: Option<PathBuf>,
     pub updated_at: u64,
 }
@@ -149,7 +145,9 @@ pub fn is_uuid(value: &str) -> bool {
 }
 
 pub fn encode_project(cwd: &str) -> String {
-    cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    cwd.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 pub fn find_transcript(paths: &Paths, cli_id: &str, cwd: &str) -> Option<PathBuf> {
@@ -178,7 +176,6 @@ fn find_transcript_with(
             if let Some(path) = entry.as_ref().filter(|p| p.is_file()) {
                 return Some(path.clone());
             }
-            // Duplicate across multiple project dirs: try canonicalized cwd to disambiguate.
             if !cwd.is_empty() {
                 if let Ok(real) = fs::canonicalize(cwd) {
                     let path = projects.join(encode_project(&real.to_string_lossy())).join(&name);
@@ -210,6 +207,7 @@ fn pid_alive(pid: i64) -> bool {
     let alive = unsafe { libc::kill(pid as i32, 0) == 0 };
     alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
+
 #[cfg(not(unix))]
 fn pid_alive(pid: i64) -> bool {
     pid > 0
@@ -221,17 +219,26 @@ fn live_record(record: &Value) -> Option<(&str, Live)> {
     if !pid_alive(pid) {
         return None;
     }
-    Some((id, Live {
-        pid,
-        host: record["hostSessionId"].as_str().map(str::to_owned),
-        status: record["status"].as_str().unwrap_or("unknown").into(),
-        socket: record["messagingSocketPath"].as_str().map(PathBuf::from).filter(|p| p.is_absolute()),
-        updated_at: record["updatedAt"].as_u64().unwrap_or(0),
-    }))
+    Some((
+        id,
+        Live {
+            pid,
+            status: record["status"].as_str().unwrap_or("unknown").into(),
+            socket: record["messagingSocketPath"]
+                .as_str()
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute()),
+            updated_at: record["updatedAt"].as_u64().unwrap_or(0),
+        },
+    ))
 }
 
 fn live_rank(process: &Live) -> (bool, u64, i64) {
-    (process.socket.as_deref().is_some_and(Path::exists), process.updated_at, process.pid)
+    (
+        process.socket.as_deref().is_some_and(Path::exists),
+        process.updated_at,
+        process.pid,
+    )
 }
 
 /// CLI session id -> process currently attached to it (desktop or terminal).
@@ -242,7 +249,12 @@ pub fn live_processes(paths: &Paths) -> HashMap<String, Live> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Some(record) = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        let Some(record) = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        else {
+            continue;
+        };
         if let Some((id, process)) = live_record(&record) {
             let replace = live.get(id).is_none_or(|cur| live_rank(&process) > live_rank(cur));
             if replace {
@@ -253,97 +265,18 @@ pub fn live_processes(paths: &Paths) -> HashMap<String, Live> {
     live
 }
 
-#[cfg(unix)]
-fn read_optional_record(path: &Path) -> io::Result<Option<Value>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-// Delivery decisions need to distinguish a missing writer from unreadable
-// state and competing live processes. Listing sessions is best effort.
-#[cfg(unix)]
-pub(super) fn creation_writer(paths: &Paths, sid: &str) -> Result<Option<Live>, String> {
-    let unreadable = "无法核实 Claude 写入进程，首条消息尚未发送";
-    let entries = match fs::read_dir(paths.claude_home.join("sessions")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(unreadable.into()),
-    };
-    let mut writer = None;
-    for entry in entries {
-        let path = entry.map_err(|_| unreadable)?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(record) = read_optional_record(&path).map_err(|_| unreadable)? else { continue };
-        if record["sessionId"].as_str() != Some(sid) {
-            continue;
-        }
-        record["pid"].as_i64().filter(|p| *p > 1).ok_or(unreadable)?;
-        let Some((_, process)) = live_record(&record) else { continue };
-        if writer.replace(process).is_some() {
-            return Err("多个 Claude 进程正在写入同一会话，首条消息尚未发送".into());
-        }
-    }
-    Ok(writer)
-}
-
-#[cfg(unix)]
-fn subdirectories(path: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut dirs = Vec::new();
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            dirs.push(entry.path());
-        }
-    }
-    Ok(dirs)
-}
-
-/// A resume-link import uses local_<CLI UUID>. Read that exact native record
-/// across account/org directories without opening other sessions' transcripts.
-#[cfg(unix)]
-pub(super) fn imported_session(paths: &Paths, sid: &str) -> Result<Option<Session>, String> {
-    if !is_uuid(sid) { return Err("Claude 会话 ID 无效".into()); }
-    let id = format!("local_{sid}");
-    let name = format!("{id}.json");
-    let base = paths.app_data.as_ref().ok_or("找不到 Claude 桌面数据")?.join("claude-code-sessions");
-    let unreadable = "无法核实 Claude 桌面会话索引，首条消息尚未发送";
-    let mut session = None;
-    for account in subdirectories(&base).map_err(|_| unreadable)? {
-        for org in subdirectories(&account).map_err(|_| unreadable)? {
-            let Some(raw) = read_optional_record(&org.join(&name)).map_err(|_| unreadable)? else { continue };
-            if session.is_some() || raw["sessionId"] != id || raw["cliSessionId"] != sid {
-                return Err("Claude 桌面会话身份不唯一或与手机请求不匹配，首条消息尚未发送".into());
-            }
-            session = Some(session_from(paths, &raw, &HashMap::new()).ok_or(unreadable)?);
-        }
-    }
-    // Desktop-originated sessions can have a different native UUID. Match
-    // metadata without opening other transcripts or replacing an ambiguous ID.
-    for record in desktop_records(paths).iter().filter(|r| r["cliSessionId"] == sid && r["sessionId"] != id) {
-        let other = record["sessionId"].as_str().filter(|v|
-            v.strip_prefix("local_").is_some_and(is_uuid)).ok_or(unreadable)?;
-        if session.is_some() {
-            return Err("Claude 桌面会话身份不唯一，首条消息尚未发送".into());
-        }
-        let exact = desktop_record_by_name(paths, &format!("{other}.json")).ok_or(unreadable)?;
-        if exact["cliSessionId"] != sid || exact["sessionId"] != other { return Err(unreadable.into()); }
-        session = Some(session_from(paths, &exact, &HashMap::new()).ok_or(unreadable)?);
-    }
-    Ok(session)
-}
-
-/// Entries the desktop keeps in `waiting-input/` while a session waits for you.
 fn waiting_entries(paths: &Paths) -> Vec<String> {
-    let Some(base) = paths.app_data.as_ref().map(|p| p.join("claude-code-sessions")) else { return vec![] };
+    let Some(base) = paths.app_data.as_ref().map(|p| p.join("claude-code-sessions")) else {
+        return vec![];
+    };
     let mut names = Vec::new();
     for account in fs::read_dir(base).into_iter().flatten().flatten() {
         for org in fs::read_dir(account.path()).into_iter().flatten().flatten() {
-            for entry in fs::read_dir(org.path().join("waiting-input")).into_iter().flatten().flatten() {
+            for entry in fs::read_dir(org.path().join("waiting-input"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
                 names.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
@@ -352,7 +285,9 @@ fn waiting_entries(paths: &Paths) -> Vec<String> {
 }
 
 fn desktop_records(paths: &Paths) -> Vec<std::sync::Arc<Value>> {
-    let Some(base) = paths.app_data.as_ref().map(|p| p.join("claude-code-sessions")) else { return vec![] };
+    let Some(base) = paths.app_data.as_ref().map(|p| p.join("claude-code-sessions")) else {
+        return vec![];
+    };
     let mut records = Vec::new();
     for account in fs::read_dir(base).into_iter().flatten().flatten() {
         for org in fs::read_dir(account.path()).into_iter().flatten().flatten() {
@@ -392,7 +327,11 @@ fn session_from_opts(
 ) -> Option<Session> {
     let cli_id = raw["cliSessionId"].as_str().filter(|v| is_uuid(v))?.to_string();
     let id = raw["sessionId"].as_str()?.to_string();
-    let cwd = raw["cwd"].as_str().or(raw["originCwd"].as_str()).unwrap_or("").to_string();
+    let cwd = raw["cwd"]
+        .as_str()
+        .or(raw["originCwd"].as_str())
+        .unwrap_or("")
+        .to_string();
     let archived = raw["isArchived"] == true;
     let transcript = if resolve_transcript {
         find_transcript_with(paths, &cli_id, &cwd, lookup)
@@ -400,7 +339,10 @@ fn session_from_opts(
         None
     };
     let message_at = if resolve_transcript {
-        transcript.as_deref().map(super::activity::last_message_ms).unwrap_or(0)
+        transcript
+            .as_deref()
+            .map(super::activity::last_message_ms)
+            .unwrap_or(0)
     } else {
         0
     };
@@ -409,7 +351,11 @@ fn session_from_opts(
     Some(Session {
         message_at,
         transcript,
-        started_by: if raw["lineageDetached"] == true { None } else { id_of(&spawn["sessionId"]) },
+        started_by: if raw["lineageDetached"] == true {
+            None
+        } else {
+            id_of(&spawn["sessionId"])
+        },
         forked_from: id_of(&raw["forkedFromSessionId"]),
         lineage: if spawn["userFork"] == true || raw["forkedFromSessionId"].is_string() {
             Some("fork")
@@ -429,7 +375,10 @@ fn session_from_opts(
         turn_ended_at: raw["lastTurnEdgeAt"].as_u64().unwrap_or(0),
         focused_at: raw["lastFocusedAt"].as_u64().unwrap_or(0),
         waiting: false,
-        group_id: raw["groupId"].as_str().filter(|s| !s.is_empty()).map(Into::into),
+        group_id: raw["groupId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(Into::into),
         id,
         cli_id,
         cwd,
@@ -440,38 +389,6 @@ fn session_from(paths: &Paths, raw: &Value, live: &HashMap<String, Live>) -> Opt
     session_from_opts(paths, raw, live, None, true)
 }
 
-pub(super) fn legacy_registry(paths: &Paths) -> Result<Vec<Value>, String> {
-    match fs::read(&paths.registry) {
-        Ok(b) => serde_json::from_slice(&b).map_err(|_| "无法解析手机会话登记簿".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-        Err(_) => Err("无法读取手机会话登记簿".into()),
-    }
-}
-
-pub fn read_registry(paths: &Paths) -> Vec<Value> {
-    #[allow(unused_mut)]
-    let mut entries = legacy_registry(paths).unwrap_or_default();
-    #[cfg(unix)]
-    entries.extend(super::pending_sync::registry_entries(paths).unwrap_or_default());
-    entries
-}
-
-/// Track phone-created CLI sessions until Claude Desktop imports them.
-#[cfg(not(unix))]
-pub fn remember(paths: &Paths, cli_id: &str, cwd: &str, model: &str, title: &str, group_id: Option<&str>) -> Result<(), String> {
-    let mut entries = read_registry(paths);
-    entries.retain(|e| e["cliSessionId"] != cli_id);
-    entries.push(json!({"cliSessionId":cli_id,"cwd":cwd,"model":model,"title":title,"groupId":group_id,"createdAt":crate::now_ms()}));
-    let start = entries.len().saturating_sub(MAX_REGISTRY);
-    if let Some(parent) = paths.registry.parent() {
-        fs::create_dir_all(parent).map_err(|_| "无法保存 Claude 会话记录")?;
-    }
-    let tmp = paths.registry.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&tmp, Value::Array(entries[start..].to_vec()).to_string())
-        .and_then(|_| fs::rename(&tmp, &paths.registry))
-        .map_err(|_| "无法保存 Claude 会话记录".into())
-}
-
 pub fn sessions(paths: &Paths, include_archived: bool) -> Vec<Session> {
     let mut all = sessions_with_archived_meta(paths, include_archived);
     if !include_archived {
@@ -480,9 +397,7 @@ pub fn sessions(paths: &Paths, include_archived: bool) -> Vec<Session> {
     all
 }
 
-/// Scan all sessions once. When `resolve_archived` is false, archived sessions
-/// still retain cwd/group metadata for sidebar section resolution while skipping
-/// transcript lookup and JSONL tail scans.
+/// Unified read-only scan merging Claude Desktop sessions and ClawKit phone-created sessions.
 pub fn sessions_with_archived_meta(paths: &Paths, resolve_archived: bool) -> Vec<Session> {
     let live = live_processes(paths);
     let lookup = super::transcript_cache::snapshot(&paths.claude_home.join("projects"));
@@ -493,14 +408,16 @@ pub fn sessions_with_archived_meta(paths: &Paths, resolve_archived: bool) -> Vec
             session_from_opts(paths, r, &live, Some(&lookup), resolve_tx)
         })
         .collect();
-    let known: std::collections::HashSet<String> = list.iter().map(|s| s.cli_id.clone()).collect();
-    for entry in read_registry(paths) {
-        let Some(cli_id) = entry["cliSessionId"].as_str().filter(|id| is_uuid(id) && !known.contains(*id)) else { continue };
-        let raw = json!({"sessionId":format!("cli:{cli_id}"),"cliSessionId":cli_id,"cwd":entry["cwd"],
-            "model":entry["model"],"title":entry["title"],"groupId":entry["groupId"],"createdAt":entry["createdAt"],"lastActivityAt":entry["createdAt"]});
-        // A new session has no transcript until the CLI writes its first record.
-        let fresh = crate::now_ms().saturating_sub(entry["createdAt"].as_u64().unwrap_or(0)) < 10 * 60 * 1000;
-        if let Some(session) = session_from_opts(paths, &raw, &live, Some(&lookup), true).filter(|s| s.transcript.is_some() || fresh) {
+    let known: HashSet<String> = list.iter().map(|s| s.cli_id.clone()).collect();
+    for entry in super::store::list(paths) {
+        if !entry.accepted || known.contains(&entry.cli_session_id) {
+            continue;
+        }
+        let raw = super::store::session_to_raw(&entry);
+        let fresh = crate::now_ms().saturating_sub(entry.created_at) < 10 * 60 * 1000;
+        if let Some(session) = session_from_opts(paths, &raw, &live, Some(&lookup), true)
+            .filter(|s| s.transcript.is_some() || fresh)
+        {
             list.push(session);
         }
     }
@@ -514,10 +431,12 @@ pub fn sessions_with_archived_meta(paths: &Paths, resolve_archived: bool) -> Vec
 }
 
 pub fn resolve(paths: &Paths, id: &str) -> Result<Session, String> {
-    let valid = id.strip_prefix("local_").or_else(|| id.strip_prefix("cli:")).is_some_and(is_uuid);
-    if !valid {
-        return Err("Claude 会话 ID 无效".into());
-    }
+    let cli_uuid = id
+        .strip_prefix("local_")
+        .or_else(|| id.strip_prefix("cli:"))
+        .or_else(|| is_uuid(id).then_some(id))
+        .filter(|u| is_uuid(u))
+        .ok_or_else(|| "Claude 会话 ID 无效".to_string())?;
     let live = live_processes(paths);
     let waiting = waiting_entries(paths);
     let finish = |mut session: Session| {
@@ -533,26 +452,26 @@ pub fn resolve(paths: &Paths, id: &str) -> Result<Session, String> {
                 }
             }
         }
-    } else if let Some(cli_id) = id.strip_prefix("cli:") {
-        if let Some(raw) = desktop_record_by_name(paths, &format!("local_{cli_id}.json")) {
-            if raw["cliSessionId"].as_str() == Some(cli_id) {
+    } else {
+        if let Some(raw) = desktop_record_by_name(paths, &format!("local_{cli_uuid}.json")) {
+            if raw["cliSessionId"].as_str() == Some(cli_uuid) {
                 if let Some(session) = session_from(paths, &raw, &live) {
                     return Ok(finish(session));
                 }
             }
         }
-        if let Some(entry) = read_registry(paths).into_iter().find(|e| e["cliSessionId"].as_str() == Some(cli_id)) {
-            let raw = json!({"sessionId":format!("cli:{cli_id}"),"cliSessionId":cli_id,"cwd":entry["cwd"],
-                "model":entry["model"],"title":entry["title"],"groupId":entry["groupId"],"createdAt":entry["createdAt"],"lastActivityAt":entry["createdAt"]});
-            let fresh = crate::now_ms().saturating_sub(entry["createdAt"].as_u64().unwrap_or(0)) < 10 * 60 * 1000;
-            if let Some(session) = session_from(paths, &raw, &live).filter(|s| s.transcript.is_some() || fresh) {
+        if let Ok(Some(entry)) = super::store::find(paths, cli_uuid) {
+            let raw = super::store::session_to_raw(&entry);
+            let fresh = crate::now_ms().saturating_sub(entry.created_at) < 10 * 60 * 1000;
+            if let Some(session) =
+                session_from(paths, &raw, &live).filter(|s| s.transcript.is_some() || fresh)
+            {
                 return Ok(finish(session));
             }
         }
     }
-    // Fallback for non-standard desktop filenames where cliSessionId != filename UUID.
-    let cli_id = id.strip_prefix("cli:");
-    sessions(paths, true).into_iter().find(|s| s.id == id || cli_id == Some(s.cli_id.as_str()))
+    sessions(paths, true)
+        .into_iter()
+        .find(|s| s.id == id || s.cli_id == cli_uuid)
         .ok_or_else(|| "电脑上找不到这个 Claude 会话".into())
 }
-

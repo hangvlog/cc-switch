@@ -8,8 +8,7 @@ use serde_json::{json, Value};
 use std::{path::PathBuf, time::{Duration, Instant}};
 
 fn main() -> Result<(), String> {
-    #[cfg(unix)]
-    clawkit_desktop_bridge::claude::maybe_run_hook();
+    clawkit_desktop_bridge::claude::maybe_run_legacy_noop();
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 4 {
         return Err("Usage: claude_probe <storage dir> <method> '<json params>'".into());

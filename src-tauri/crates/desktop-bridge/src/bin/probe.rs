@@ -3,8 +3,7 @@ use clawkit_desktop_bridge::Bridge;
 use serde_json::json;
 use std::path::PathBuf;
 fn main() -> Result<(), String> {
-    #[cfg(unix)]
-    clawkit_desktop_bridge::claude::maybe_run_page_bridge();
+    clawkit_desktop_bridge::claude::maybe_run_legacy_noop();
     clawkit_desktop_bridge::maybe_run_router();
     clawkit_desktop_bridge::native::maybe_run_adapter();
     let home = std::env::var_os("CODEX_HOME")
