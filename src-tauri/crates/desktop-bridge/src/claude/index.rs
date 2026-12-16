@@ -324,6 +324,18 @@ pub fn has_desktop_record(paths: &Paths, cli_id: &str) -> bool {
     is_uuid(cli_id) && desktop_record_by_name(paths, &format!("local_{cli_id}.json")).is_some()
 }
 
+pub fn desktop_record_title(paths: &Paths, cli_id: &str) -> Option<String> {
+    if !is_uuid(cli_id) {
+        return None;
+    }
+    let rec = desktop_record_by_name(paths, &format!("local_{cli_id}.json"))?;
+    rec["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn session_from_opts(
     paths: &Paths,
     raw: &Value,

@@ -1,32 +1,36 @@
-//! Post-turn adoption of phone-created Claude CLI sessions into a running
-//! Claude Desktop instance via its official `claude://resume?session=<uuid>`
-//! deep link.
+//! Deferred post-turn adoption of phone-created Claude CLI sessions into a
+//! running Claude Desktop instance via its official `claude://resume` deep link,
+//! plus standalone macOS Accessibility sidebar section placement.
 //!
 //! Design invariants:
-//! - Headless Turn 1 never waits on Claude Desktop; adoption only runs after
-//!   the CLI process exits (`refuseWhileBusy` in Claude Desktop requires no
-//!   active writer).
-//! - Zero DevTools injection, zero fake MCP servers, zero Accessibility/AX UI
-//!   automation, and zero mutation of `claude_desktop_config.json`.
-//! - Never force-launches Claude Desktop when the user closed it; defers
-//!   adoption while the user is actively typing/clicking on macOS and restores
-//!   the previous frontmost app once `local_<uuid>.json` lands on disk.
+//! - Headless Turn 1 never blocks on Claude Desktop.
+//! - Deferred gating prevents mid-work black flashes / forced route jumps while
+//!   the user is actively viewing Claude Desktop (requires >= 45s idle when
+//!   Claude is frontmost, >= 15s idle when another app is frontmost).
+//! - On macOS, when Accessibility permission is granted and the session targets
+//!   a manual sidebar section (e.g. `Chat专项`), moves the newly imported row
+//!   from Recents into that section via standalone `sidebar_mover.m` without
+//!   DevTools injection, fake MCP servers, or hooks.
+#[path = "adopt_platform.rs"]
+mod platform;
+
 use super::{
     index::{self, Paths},
     runner::Turns,
-    store,
+    sidebar, store,
 };
+use platform::{FrontState, MoveStatus, OsPlatform, Platform};
 use std::{
-    process::{Command, Stdio},
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
-const CLAUDE_BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
-const MIN_IDLE_SECS: f64 = 2.0;
+const CLAUDE_FRONT_IDLE_SECS: f64 = 45.0;
+const OTHER_APP_IDLE_SECS: f64 = 15.0;
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(6);
 const CONFIRM_POLL: Duration = Duration::from_millis(100);
-const RESTORE_GRACE: Duration = Duration::from_millis(1200);
+const GROUP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+const SIDEBAR_SETTLE: Duration = Duration::from_millis(350);
 const MISSING_TRANSCRIPT_GIVEUP_MS: u64 = 10 * 60 * 1000;
 
 pub fn resume_url(cli_id: &str) -> Option<String> {
@@ -47,29 +51,35 @@ impl Adopter {
         let signal = Arc::new((Mutex::new(true), Condvar::new()));
         let worker_signal = signal.clone();
         std::thread::spawn(move || {
-            // Brief startup delay so daemon initialization and cache warm-up settle first.
             std::thread::sleep(Duration::from_secs(2));
             let platform = OsPlatform;
             loop {
-                let outcome = sync_once(&paths, &turns, &platform, CONFIRM_TIMEOUT, CONFIRM_POLL);
+                let outcome = sync_once(
+                    &paths,
+                    &turns,
+                    &platform,
+                    CONFIRM_TIMEOUT,
+                    GROUP_CONFIRM_TIMEOUT,
+                    CONFIRM_POLL,
+                    SIDEBAR_SETTLE,
+                );
                 let Ok(mut dirty) = worker_signal.0.lock() else { return };
                 if *dirty {
                     *dirty = false;
                     continue;
                 }
                 if outcome.pending_remaining {
-                    let (guard, _) = worker_signal
+                    let (mut guard, _) = worker_signal
                         .1
                         .wait_timeout(dirty, outcome.wait_hint)
                         .unwrap_or_else(|e| e.into_inner());
-                    let mut g = guard;
-                    *g = false;
+                    *guard = false;
                 } else {
-                    let mut g = worker_signal
+                    let mut guard = worker_signal
                         .1
                         .wait(dirty)
                         .unwrap_or_else(|e| e.into_inner());
-                    *g = false;
+                    *guard = false;
                 }
             }
         });
@@ -92,186 +102,72 @@ struct SyncOutcome {
     wait_hint: Duration,
 }
 
-trait Platform {
-    fn desktop_running(&self) -> bool;
-    fn idle_seconds(&self) -> Option<f64>;
-    fn frontmost_app(&self) -> Option<String>;
-    fn open_resume_url(&self, url: &str) -> Result<(), String>;
-    fn restore_app(&self, app_id: &str);
+fn assigned_to(paths: &Paths, local_id: &str, group_id: &str) -> bool {
+    sidebar::read(paths.app_data.as_deref())
+        .assignments
+        .get(local_id)
+        .map(String::as_str)
+        == Some(group_id)
 }
 
-struct OsPlatform;
-
-impl Platform for OsPlatform {
-    fn desktop_running(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            Command::new("/usr/bin/lsappinfo")
-                .args(["find", &format!("bundleid={CLAUDE_BUNDLE_ID}")])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .is_some_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+fn confirm_group_assignment(
+    paths: &Paths,
+    local_id: &str,
+    group_id: &str,
+    timeout: Duration,
+    poll: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if assigned_to(paths, local_id, group_id) {
+            return true;
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            Command::new("tasklist")
-                .args(["/FI", "IMAGENAME eq Claude.exe", "/NH"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .is_some_and(|o| {
-                    o.status.success()
-                        && String::from_utf8_lossy(&o.stdout)
-                            .to_ascii_lowercase()
-                            .contains("claude.exe")
-                })
+        if Instant::now() >= deadline {
+            return false;
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            Command::new("pgrep")
-                .args(["-f", "claude-desktop"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        }
-    }
-
-    fn idle_seconds(&self) -> Option<f64> {
-        #[cfg(target_os = "macos")]
-        {
-            let output = Command::new("/usr/sbin/ioreg")
-                .args(["-c", "IOHIDSystem", "-d", "4"])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            parse_hid_idle_seconds(&String::from_utf8_lossy(&output.stdout))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
-        }
-    }
-
-    fn frontmost_app(&self) -> Option<String> {
-        #[cfg(target_os = "macos")]
-        {
-            let list = Command::new("/usr/bin/lsappinfo")
-                .arg("visibleProcessList")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !list.status.success() {
-                return None;
-            }
-            let first_asn = String::from_utf8_lossy(&list.stdout)
-                .split_whitespace()
-                .next()?
-                .to_string();
-            let info = Command::new("/usr/bin/lsappinfo")
-                .args(["info", "-only", "CFBundleIdentifier", &first_asn])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !info.status.success() {
-                return None;
-            }
-            let bundle = parse_lsappinfo_bundle_id(&String::from_utf8_lossy(&info.stdout))?;
-            if matches!(
-                bundle.as_str(),
-                CLAUDE_BUNDLE_ID | "com.apple.loginwindow" | "com.apple.ScreenSaver.Engine"
-            ) {
-                return None;
-            }
-            Some(bundle)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
-        }
-    }
-
-    fn open_resume_url(&self, url: &str) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        let mut command = {
-            let mut c = Command::new("/usr/bin/open");
-            c.args(["-g", "-b", CLAUDE_BUNDLE_ID, url]);
-            c
-        };
-        #[cfg(windows)]
-        let mut command = {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut c = Command::new("rundll32.exe");
-            c.args(["url.dll,FileProtocolHandler", url]);
-            c.creation_flags(CREATE_NO_WINDOW);
-            c
-        };
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let mut command = {
-            let mut c = Command::new("xdg-open");
-            c.arg(url);
-            c
-        };
-        let status = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| "无法通知 Claude 桌面端导入会话")?;
-        status
-            .success()
-            .then_some(())
-            .ok_or_else(|| "Claude 桌面端未接受会话导入".into())
-    }
-
-    fn restore_app(&self, app_id: &str) {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("/usr/bin/open")
-                .args(["-b", app_id])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = app_id;
-        }
+        std::thread::sleep(poll);
     }
 }
 
-fn parse_hid_idle_seconds(text: &str) -> Option<f64> {
-    for line in text.lines() {
-        if !line.contains("HIDIdleTime") {
-            continue;
+#[allow(clippy::too_many_arguments)]
+fn try_move_group(
+    paths: &Paths,
+    platform: &dyn Platform,
+    cli_id: &str,
+    fallback_title: &str,
+    group_id: &str,
+    section_name: &str,
+    allow_any_code_page: bool,
+    group_timeout: Duration,
+    poll: Duration,
+) -> (bool, Duration) {
+    let local_id = format!("local_{cli_id}");
+    if assigned_to(paths, &local_id, group_id) {
+        store::mark_group_synced(paths, cli_id);
+        return (false, Duration::from_secs(15));
+    }
+    let title = index::desktop_record_title(paths, cli_id)
+        .unwrap_or_else(|| fallback_title.to_string());
+    match platform.move_to_section(&local_id, &title, section_name, allow_any_code_page) {
+        MoveStatus::Moved => {
+            if confirm_group_assignment(paths, &local_id, group_id, group_timeout, poll) {
+                store::mark_group_synced(paths, cli_id);
+                (false, Duration::from_secs(15))
+            } else {
+                store::record_group_attempt(paths, cli_id);
+                (true, Duration::from_secs(15))
+            }
         }
-        let val = line.split('=').nth(1)?.trim();
-        if let Ok(ns) = val.parse::<u64>() {
-            return Some(ns as f64 / 1_000_000_000.0);
+        MoveStatus::NoPermission => {
+            store::mark_group_synced(paths, cli_id);
+            (false, Duration::from_secs(15))
+        }
+        MoveStatus::BusyOrLocked => (true, Duration::from_secs(5)),
+        MoveStatus::NotFound => {
+            store::record_group_attempt(paths, cli_id);
+            (true, Duration::from_secs(15))
         }
     }
-    None
-}
-
-fn parse_lsappinfo_bundle_id(text: &str) -> Option<String> {
-    let val = text.split('=').nth(1)?.trim();
-    let trimmed = val.trim_matches('"').trim();
-    (!trimmed.is_empty() && trimmed != "[ NULL ]").then(|| trimmed.to_string())
 }
 
 fn sync_once(
@@ -279,7 +175,9 @@ fn sync_once(
     turns: &Turns,
     platform: &dyn Platform,
     confirm_timeout: Duration,
+    group_timeout: Duration,
     confirm_poll: Duration,
+    sidebar_settle: Duration,
 ) -> SyncOutcome {
     let pending = store::pending_desktop_sync(paths);
     if pending.is_empty() {
@@ -291,27 +189,60 @@ fn sync_once(
 
     let now = crate::now_ms();
     let live = index::live_processes(paths);
+    let layout = sidebar::read(paths.app_data.as_deref());
     let mut remaining = false;
     let mut wait_hint = Duration::from_secs(15);
 
-    for (idx, entry) in pending.iter().enumerate() {
+    for (idx, item) in pending.iter().enumerate() {
+        let entry = &item.session;
         let cli_id = &entry.cli_session_id;
-        if index::has_desktop_record(paths, cli_id) {
+        let local_id = format!("local_{cli_id}");
+        let mut desktop_synced = item.desktop_synced;
+        let mut group_synced = item.group_synced;
+
+        if !desktop_synced && index::has_desktop_record(paths, cli_id) {
             store::mark_desktop_synced(paths, cli_id);
+            desktop_synced = true;
+        }
+        let target_group = entry.group_id.as_deref().filter(|g| !g.is_empty()).and_then(|gid| {
+            layout.manual_section_name(gid).map(|name| (gid, name))
+        });
+        if !group_synced {
+            match target_group {
+                None => {
+                    store::mark_group_synced(paths, cli_id);
+                    group_synced = true;
+                }
+                Some((gid, _))
+                    if layout.assignments.get(&local_id).map(String::as_str) == Some(gid) =>
+                {
+                    store::mark_group_synced(paths, cli_id);
+                    group_synced = true;
+                }
+                _ => {}
+            }
+        }
+        if desktop_synced && group_synced {
             continue;
         }
         if now.saturating_sub(entry.created_at) > store::SYNC_TTL_MS {
-            store::mark_desktop_synced(paths, cli_id);
+            if !desktop_synced {
+                store::mark_desktop_synced(paths, cli_id);
+            }
+            if !group_synced {
+                store::mark_group_synced(paths, cli_id);
+            }
             continue;
         }
-        if turns.running(cli_id).is_some() || live.contains_key(cli_id) {
+        if !desktop_synced && (turns.running(cli_id).is_some() || live.contains_key(cli_id)) {
             remaining = true;
             wait_hint = wait_hint.min(Duration::from_secs(3));
             continue;
         }
-        if index::find_transcript(paths, cli_id, &entry.cwd).is_none() {
+        if !desktop_synced && index::find_transcript(paths, cli_id, &entry.cwd).is_none() {
             if now.saturating_sub(entry.created_at) > MISSING_TRANSCRIPT_GIVEUP_MS {
                 store::mark_desktop_synced(paths, cli_id);
+                store::mark_group_synced(paths, cli_id);
             } else {
                 remaining = true;
                 wait_hint = wait_hint.min(Duration::from_secs(3));
@@ -323,51 +254,106 @@ fn sync_once(
             wait_hint = wait_hint.min(Duration::from_secs(15));
             break;
         }
-        if platform.idle_seconds().is_some_and(|s| s < MIN_IDLE_SECS) {
-            remaining = true;
-            wait_hint = wait_hint.min(Duration::from_millis(1500));
-            break;
-        }
 
-        let Some(url) = resume_url(cli_id) else {
-            store::mark_desktop_synced(paths, cli_id);
-            continue;
-        };
-        let prev_app = platform.frontmost_app();
-        if platform.open_resume_url(&url).is_err() {
-            store::record_sync_attempt(paths, cli_id);
-            remaining = true;
-            wait_hint = wait_hint.min(Duration::from_secs(15));
-            continue;
-        }
+        let front = platform.front_state();
+        let idle = platform.idle_seconds();
 
-        let deadline = Instant::now() + confirm_timeout;
-        let restore_at = Instant::now() + RESTORE_GRACE;
-        let mut restored = false;
-        let mut adopted = false;
-        while Instant::now() < deadline {
-            if index::has_desktop_record(paths, cli_id) {
-                adopted = true;
+        if !desktop_synced {
+            let need_idle = match front {
+                FrontState::ScreenLocked => 0.0,
+                FrontState::ClaudeFront => CLAUDE_FRONT_IDLE_SECS,
+                FrontState::OtherApp(_) | FrontState::Unknown => OTHER_APP_IDLE_SECS,
+            };
+            if need_idle > 0.0 && idle.is_some_and(|s| s < need_idle) {
+                remaining = true;
+                wait_hint = wait_hint.min(Duration::from_secs(5));
                 break;
             }
-            if !restored && Instant::now() >= restore_at {
-                maybe_restore_app(platform, prev_app.as_deref());
-                restored = true;
+            let Some(url) = resume_url(cli_id) else {
+                store::mark_desktop_synced(paths, cli_id);
+                store::mark_group_synced(paths, cli_id);
+                continue;
+            };
+            if platform.open_resume_url(&url).is_err() {
+                store::record_sync_attempt(paths, cli_id);
+                remaining = true;
+                wait_hint = wait_hint.min(Duration::from_secs(15));
+                continue;
             }
-            std::thread::sleep(confirm_poll);
-        }
-        if !restored {
-            maybe_restore_app(platform, prev_app.as_deref());
-        }
-        if adopted || index::has_desktop_record(paths, cli_id) {
-            store::mark_desktop_synced(paths, cli_id);
+            let deadline = Instant::now() + confirm_timeout;
+            let mut adopted = false;
+            while Instant::now() < deadline {
+                if index::has_desktop_record(paths, cli_id) {
+                    adopted = true;
+                    break;
+                }
+                std::thread::sleep(confirm_poll);
+            }
+            if adopted || index::has_desktop_record(paths, cli_id) {
+                store::mark_desktop_synced(paths, cli_id);
+                if !group_synced {
+                    if let Some((gid, section_name)) = target_group {
+                        if front != FrontState::ScreenLocked {
+                            if !sidebar_settle.is_zero() {
+                                std::thread::sleep(sidebar_settle);
+                            }
+                            let (more, hint) = try_move_group(
+                                paths,
+                                platform,
+                                cli_id,
+                                &entry.title,
+                                gid,
+                                section_name,
+                                false,
+                                group_timeout,
+                                confirm_poll,
+                            );
+                            if more {
+                                remaining = true;
+                                wait_hint = wait_hint.min(hint);
+                            }
+                        } else {
+                            remaining = true;
+                            wait_hint = wait_hint.min(Duration::from_secs(15));
+                        }
+                    }
+                }
+            } else {
+                store::record_sync_attempt(paths, cli_id);
+                remaining = true;
+                wait_hint = wait_hint.min(Duration::from_secs(15));
+            }
+            if let FrontState::OtherApp(ref prev_app) = front {
+                maybe_restore_app(platform, prev_app);
+            }
             if idx + 1 < pending.len() {
                 std::thread::sleep(Duration::from_millis(300));
             }
-        } else {
-            store::record_sync_attempt(paths, cli_id);
-            remaining = true;
-            wait_hint = wait_hint.min(Duration::from_secs(15));
+            continue;
+        }
+
+        // Already adopted (`desktop_synced == true`), only sidebar section move remains.
+        if let Some((gid, section_name)) = target_group {
+            if front != FrontState::ClaudeFront || idle.is_some_and(|s| s < CLAUDE_FRONT_IDLE_SECS) {
+                remaining = true;
+                wait_hint = wait_hint.min(Duration::from_secs(10));
+                continue;
+            }
+            let (more, hint) = try_move_group(
+                paths,
+                platform,
+                cli_id,
+                &entry.title,
+                gid,
+                section_name,
+                true,
+                group_timeout,
+                confirm_poll,
+            );
+            if more {
+                remaining = true;
+                wait_hint = wait_hint.min(hint);
+            }
         }
     }
 
@@ -377,9 +363,7 @@ fn sync_once(
     }
 }
 
-fn maybe_restore_app(platform: &dyn Platform, prev_app: Option<&str>) {
-    let Some(app_id) = prev_app else { return };
-    // If the user explicitly clicked or typed during adoption, respect their new focus.
+fn maybe_restore_app(platform: &dyn Platform, app_id: &str) {
     if platform.idle_seconds().is_some_and(|s| s < 0.8) {
         return;
     }

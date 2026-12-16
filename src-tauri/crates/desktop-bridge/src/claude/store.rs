@@ -26,6 +26,13 @@ pub struct StoredSession {
     pub updated_at: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct PendingSync {
+    pub session: StoredSession,
+    pub desktop_synced: bool,
+    pub group_synced: bool,
+}
+
 pub enum CreateStage {
     New,
     Existing(StoredSession),
@@ -69,6 +76,8 @@ fn open_db(paths: &Paths) -> Result<Connection, String> {
             accepted INTEGER NOT NULL DEFAULT 0,
             desktop_synced INTEGER NOT NULL DEFAULT 0,
             sync_attempts INTEGER NOT NULL DEFAULT 0,
+            group_synced INTEGER NOT NULL DEFAULT 0,
+            group_attempts INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         );
@@ -78,6 +87,7 @@ fn open_db(paths: &Paths) -> Result<Connection, String> {
     ensure_sync_columns(&db)?;
     migrate_legacy_once(&db, paths);
     migrate_desktop_sync_once(&db, paths);
+    migrate_group_sync_once(&db, paths);
     Ok(db)
 }
 
@@ -92,21 +102,44 @@ fn ensure_sync_columns(db: &Connection) -> Result<(), String> {
     for name in names.flatten() {
         cols.insert(name);
     }
-    if !cols.contains("desktop_synced") {
-        db.execute(
-            "ALTER TABLE sessions ADD COLUMN desktop_synced INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .map_err(|_| "无法迁移 desktop_synced 字段")?;
-    }
-    if !cols.contains("sync_attempts") {
-        db.execute(
-            "ALTER TABLE sessions ADD COLUMN sync_attempts INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .map_err(|_| "无法迁移 sync_attempts 字段")?;
+    for (col, ddl) in [
+        ("desktop_synced", "ALTER TABLE sessions ADD COLUMN desktop_synced INTEGER NOT NULL DEFAULT 0"),
+        ("sync_attempts", "ALTER TABLE sessions ADD COLUMN sync_attempts INTEGER NOT NULL DEFAULT 0"),
+        ("group_synced", "ALTER TABLE sessions ADD COLUMN group_synced INTEGER NOT NULL DEFAULT 0"),
+        ("group_attempts", "ALTER TABLE sessions ADD COLUMN group_attempts INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !cols.contains(col) {
+            db.execute(ddl, []).map_err(|_| format!("无法迁移 {col} 字段"))?;
+        }
     }
     Ok(())
+}
+
+fn migrate_group_sync_once(db: &Connection, paths: &Paths) {
+    let done: Option<String> = db
+        .query_row("SELECT value FROM meta WHERE key='group_synced_v1'", [], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    if done.is_some() {
+        return;
+    }
+    let cutoff = crate::now_ms().saturating_sub(SYNC_TTL_MS) as i64;
+    let _ = db.execute(
+        "UPDATE sessions SET group_synced=1 WHERE group_id IS NULL OR group_id='' OR created_at < ?1",
+        [cutoff],
+    );
+    let layout = super::sidebar::read(paths.app_data.as_deref());
+    if let Ok(mut stmt) = db.prepare("SELECT cli_session_id, group_id FROM sessions WHERE group_synced=0") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (cli_id, gid) in rows.flatten() {
+                if layout.assignments.get(&format!("local_{cli_id}")).map(String::as_str) == Some(gid.as_str()) {
+                    let _ = db.execute("UPDATE sessions SET group_synced=1 WHERE cli_session_id=?1", [cli_id]);
+                }
+            }
+        }
+    }
+    let _ = db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('group_synced_v1','1')", []);
 }
 
 fn migrate_desktop_sync_once(db: &Connection, paths: &Paths) {
@@ -300,10 +333,11 @@ pub fn begin_create(
         return Ok(CreateStage::Existing(existing));
     }
     let now = crate::now_ms() as i64;
+    let group_synced = i64::from(group_id.is_none_or(|g| g.is_empty()));
     db.execute(
-        "INSERT INTO sessions(cli_session_id,cwd,model,title,group_id,permission_mode,digest,accepted,created_at,updated_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?8)",
-        params![cli_id, cwd, model, title, group_id, permission_mode, digest, now],
+        "INSERT INTO sessions(cli_session_id,cwd,model,title,group_id,permission_mode,digest,accepted,desktop_synced,group_synced,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,0,0,?8,?9,?9)",
+        params![cli_id, cwd, model, title, group_id, permission_mode, digest, group_synced, now],
     )
     .map_err(|_| "无法登记新建 Claude 会话")?;
     Ok(CreateStage::New)
@@ -334,16 +368,24 @@ pub fn touch(paths: &Paths, cli_id: &str) {
     }
 }
 
-pub fn pending_desktop_sync(paths: &Paths) -> Vec<StoredSession> {
+pub fn pending_desktop_sync(paths: &Paths) -> Vec<PendingSync> {
     let Ok(db) = open_db(paths) else { return Vec::new() };
     let cutoff = crate::now_ms().saturating_sub(SYNC_TTL_MS) as i64;
     let Ok(mut stmt) = db.prepare(
-        "SELECT cli_session_id,cwd,model,title,group_id,permission_mode,digest,accepted,created_at,updated_at
+        "SELECT cli_session_id,cwd,model,title,group_id,permission_mode,digest,accepted,created_at,updated_at,desktop_synced,group_synced
          FROM sessions
-         WHERE accepted=1 AND desktop_synced=0 AND sync_attempts < ?1 AND created_at >= ?2
+         WHERE accepted=1 AND created_at >= ?2
+           AND ((desktop_synced=0 AND sync_attempts < ?1)
+                OR (group_id IS NOT NULL AND group_id != '' AND group_synced=0 AND group_attempts < ?1))
          ORDER BY created_at ASC LIMIT 20",
     ) else { return Vec::new() };
-    let Ok(rows) = stmt.query_map(params![MAX_SYNC_ATTEMPTS as i64, cutoff], row_to_session) else {
+    let Ok(rows) = stmt.query_map(params![MAX_SYNC_ATTEMPTS as i64, cutoff], |r| {
+        Ok(PendingSync {
+            session: row_to_session(r)?,
+            desktop_synced: r.get::<_, i64>(10)? != 0,
+            group_synced: r.get::<_, i64>(11)? != 0,
+        })
+    }) else {
         return Vec::new();
     };
     rows.flatten().collect()
@@ -351,10 +393,7 @@ pub fn pending_desktop_sync(paths: &Paths) -> Vec<StoredSession> {
 
 pub fn mark_desktop_synced(paths: &Paths, cli_id: &str) {
     if let Ok(db) = open_db(paths) {
-        let _ = db.execute(
-            "UPDATE sessions SET desktop_synced=1 WHERE cli_session_id=?1",
-            [cli_id],
-        );
+        let _ = db.execute("UPDATE sessions SET desktop_synced=1 WHERE cli_session_id=?1", [cli_id]);
     }
 }
 
@@ -364,6 +403,24 @@ pub fn record_sync_attempt(paths: &Paths, cli_id: &str) {
             "UPDATE sessions
              SET sync_attempts = sync_attempts + 1,
                  desktop_synced = CASE WHEN sync_attempts + 1 >= ?2 THEN 1 ELSE desktop_synced END
+             WHERE cli_session_id=?1",
+            params![cli_id, MAX_SYNC_ATTEMPTS as i64],
+        );
+    }
+}
+
+pub fn mark_group_synced(paths: &Paths, cli_id: &str) {
+    if let Ok(db) = open_db(paths) {
+        let _ = db.execute("UPDATE sessions SET group_synced=1 WHERE cli_session_id=?1", [cli_id]);
+    }
+}
+
+pub fn record_group_attempt(paths: &Paths, cli_id: &str) {
+    if let Ok(db) = open_db(paths) {
+        let _ = db.execute(
+            "UPDATE sessions
+             SET group_attempts = group_attempts + 1,
+                 group_synced = CASE WHEN group_attempts + 1 >= ?2 THEN 1 ELSE group_synced END
              WHERE cli_session_id=?1",
             params![cli_id, MAX_SYNC_ATTEMPTS as i64],
         );
